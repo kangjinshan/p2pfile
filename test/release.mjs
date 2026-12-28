@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { access, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright-core'
@@ -18,11 +18,10 @@ try {
     execFileSync('ditto', ['-xk', zip, temp])
     execFileSync('codesign', ['--verify', '--strict', '--deep', app])
   } else {
-    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Expand-Archive -LiteralPath $env:P2P_ZIP -DestinationPath $env:P2P_DEST'],
-    { env: { ...process.env, P2P_ZIP: zip, P2P_DEST: temp } })
+    execFileSync(join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xf', zip, '-C', temp])
   }
   const executablePath = mac ? join(app, 'Contents/MacOS/P2PFile') : join(temp, 'P2PFile-win32-x64/P2PFile.exe')
+  await access(executablePath)
   client = await electron.launch({
     executablePath, args: ['--user-data-dir=' + join(temp, 'profile')], timeout: 60000
   })
