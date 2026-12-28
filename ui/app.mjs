@@ -1,5 +1,6 @@
-import { Direct } from './direct.mjs'
-import { Transfer } from './transfer.mjs'
+import { Room } from './room.mjs'
+import { Peer } from './peer.mjs'
+import { diagnostics as net } from './diagnostics.mjs'
 
 const $ = id => document.getElementById(id)
 const config = await disk.config()
@@ -71,6 +72,7 @@ function stage(status, heading, hint, icon = 'link') {
   $('approval').hidden = true
   $('folderControls').hidden = true
   $('openFolder').hidden = true
+  $('status').title = ''
   $('status').className = ''
   $('status').textContent = status
   $('stage').textContent = heading
@@ -83,32 +85,25 @@ function waitForGuest() {
 }
 
 function release(session) {
-  clearTimeout(session.failureTimer)
-  session.failureTimer = null
-  session.transfer?.close()
-  session.direct?.close()
-  session.transfer = session.direct = session.requestId = session.folder = null
-  session.awake = false
-  session.peerLeft = session.active = false
+  session.peer?.close()
+  session.room.pair = null
+  net.round(0)
+  session.peer = session.requestId = session.folder = null
+  session.active = session.awake = false
   $('history').replaceChildren()
   $('chooseFiles').hidden = true
   $('path').textContent = ''
+  $('openFolder').title = ''
   void disk.clear().catch(error => toast(error.message))
 }
 
-function guestGone(session) {
-  const interrupted = session.active
-  release(session)
-  waitForGuest()
-  toast(interrupted ? '对方已离开，重新加入并选择原目录和原文件即可续传' : '对方已离开房间')
-}
-
-function leave(message) {
+function leave(message, voluntary = false) {
   if (!current) return
   const session = current
   current = null
-  clearTimeout(session.timeout)
-  session.ws.close()
+  const notified = session.room.close()
+  if (voluntary && !notified) session.peer?.transfer?.write('leave')
+  net.signal('已断开')
   release(session)
   $('room').hidden = true
   $('home').hidden = false
@@ -117,59 +112,61 @@ function leave(message) {
   toast(message)
 }
 
-function send(session, type, fields = {}) {
-  if (current !== session || session.ws.readyState !== WebSocket.OPEN) return
-  const requestId = session.requestId || undefined
-  session.ws.send(JSON.stringify({ type, requestId, ...fields }))
+function send(session, type, fields) {
+  session.room.send(type, { requestId: session.requestId, ...fields })
 }
+
+function roomExpired(session, message) {
+  net.event('无法连接或恢复房间服务')
+  if (!session.peer?.transfer) return leave(message)
+  // A healthy, verified data channel can outlive the room service.
+  session.room.close()
+  net.signal('已失效')
+  toast('房间已失效，当前直连仍可用。再次中断后需要重新加入')
+}
+
+window.addEventListener('pagehide', () => leave('', true))
 
 function connect(host, code) {
   if (current) return
   toast('')
-  const ws = new WebSocket(config.signal)
-  const session = current = { ws, host }
+  net.reset()
+  net.signal('连接中')
+  const session = current = { host }
   formState()
-  session.timeout = setTimeout(() => {
-    if (session === current) leave('房间服务连接超时，请检查网络后重试')
-  }, 12000)
-  ws.onopen = () => send(session, host ? 'create' : 'join', { code, name: $('device').textContent })
-  let processing = Promise.resolve()
-  ws.onmessage = event => {
-    processing = processing.then(async () => {
-      if (session !== current) return
-      clearTimeout(session.timeout)
-      await receive(session, JSON.parse(event.data))
-    }).catch(error => {
-      if (session !== current) return
-      console.error('连接协商失败', error.name)
-      leave('设备直连协商失败，请检查网络后重新加入')
-    })
-  }
-  ws.onclose = () => {
-    if (session !== current) return
-    if (session.transfer) toast('房间服务已断开，当前直连仍可继续使用')
-    else leave('房间服务连接已断开，请重新连接')
-  }
+  session.room = new Room({
+    url: config.signal,
+    hello: { type: host ? 'create' : 'join', code, name: $('device').textContent, v: 2 },
+    status: (ready, delay) => {
+      net.signal(ready ? '已连接' : '等待重连')
+      if (ready) return
+      net.event('房间服务已断开，' + delay + ' 秒后重试')
+      if (!session.peer?.transfer) session.peer?.schedule()
+    },
+    expired: message => roomExpired(session, message),
+    receive: msg => receive(session, msg)
+  })
 }
 
-async function receive(session, msg) {
+function receive(session, msg) {
   const { host } = session
   if (msg.type === 'error') {
     if (msg.requestId && session.requestId !== msg.requestId) return
-    if (!session.transfer) leave(msg.message)
-    return
+    if (!session.peer) return leave(msg.message)
+    return toast(msg.message)
   }
   if (msg.type === 'created') {
     showRoom(session, msg.code)
     return waitForGuest()
   }
-  if (msg.type === 'closed') {
-    if (!session.transfer) leave('房主已关闭房间')
-    return
+  if (session.peer?.away && session.peer.transfer && (msg.type === 'closed' ||
+      (msg.type === 'left' && msg.requestId === session.requestId))) {
+    return roomExpired(session, '对方房间连接已过期')
   }
+  if (msg.type === 'closed') return leave('房主已关闭房间或恢复已过期')
   if (msg.type === 'rejected') return leave('加入申请被拒绝或已过期')
   if (msg.type === 'request' || msg.type === 'waiting') {
-    if (session.transfer) return send(session, 'reject', { requestId: msg.requestId })
+    if (session.peer) return send(session, 'reject', { requestId: msg.requestId })
     session.requestId = msg.requestId
     session.name = msg.name
     const match = msg.requestId.slice(0, 6).toUpperCase()
@@ -186,13 +183,12 @@ async function receive(session, msg) {
   if (msg.requestId !== session.requestId) return
   switch (msg.type) {
     case 'left': {
-      // The guest may have lost only its WebSocket. An established data
-      // channel is independent of signaling and can finish on its own.
-      session.peerLeft = true
-      if (!session.transfer || session.failureTimer || session.direct.channel.readyState !== 'open') {
-        guestGone(session)
-      }
-      break
+      const interrupted = session.active
+      net.event('对方已离开或恢复已过期')
+      release(session)
+      waitForGuest()
+      toast(interrupted ? '对方已离开，重新加入并选择原目录和原文件即可续传' : '对方已离开房间')
+      return
     }
     case 'approved':
       if (host) {
@@ -202,44 +198,40 @@ async function receive(session, msg) {
         $('chooseFolder').querySelector('span').textContent = '选择文件夹'
         $('confirmFolder').disabled = true
       } else {
+        // The server may confirm the directory just as this socket drops.
+        // It accepts resume only after it processed the host's confirmation.
+        session.room.pair = session.requestId
         stage('已加入房间', '等待房主确认保存位置', '确认后就可以选择文件，选择完成自动发送。', 'folder')
       }
-      break
+      return
+    case 'resumed':
     case 'ready':
-      stage('正在连接', '正在建立加密直连', '正在查找两台设备之间可用的网络路径。')
-      await negotiate(session)
-      break
-    case 'signal':
-      await session.direct?.receive(msg)
+      if (session.peer) break
+      if (!session.room.pair || session.room.pair !== msg.requestId) return
+      net.reset()
+      net.signal('已连接')
+      session.peer = new Peer({
+        host, requestId: session.requestId, room: session.room,
+        waiting: (round, hint) => {
+          const restoring = hint || round > 1
+          const title = session.active ? '直连恢复后将自动续传' : '正在建立加密直连'
+          stage(restoring ? '正在重连' : '正在连接', title,
+            hint || '第 ' + round + ' 轮连接，优先尝试公网 IPv6。', restoring ? 'resume' : 'link')
+          $('chooseFiles').hidden = true
+        },
+        connected: types => {
+          $('status').title = 'WebRTC · ' + types.join(' ↔ ')
+          showTransfer(session)
+        },
+        update: state => updateTransfer(session, state),
+        end: message => leave(message)
+      })
       break
   }
+  session.peer?.receive(msg)
 }
 
-async function negotiate(session) {
-  const valid = () => current === session && session.direct === direct
-  const direct = session.direct = new Direct({
-    host: session.host,
-    stun: config.stun,
-    signal: data => { if (valid() && !session.peerLeft) send(session, 'signal', data) },
-    connected: (channel, types) => {
-      if (!valid()) return
-      $('status').title = 'WebRTC · ' + types.join(' ↔ ')
-      showTransfer(session, channel)
-    },
-    failure: message => {
-      // A guest closing normally can race the room's "left" notification.
-      // Give that notification precedence to keep the host's room alive.
-      if (!valid() || session.failureTimer) return
-      if (session.host && session.peerLeft && session.ws.readyState === WebSocket.OPEN) return guestGone(session)
-      const finish = () => { if (valid()) leave(message) }
-      if (session.host && session.transfer) session.failureTimer = setTimeout(finish, 1200)
-      else finish()
-    }
-  })
-  await direct.start()
-}
-
-bind('leave', () => leave(current?.active ? '已中断，选择原目录和原文件即可续传' : ''))
+bind('leave', () => leave(current?.active ? '已中断，选择原目录和原文件即可续传' : '', true))
 bind('copyCode', async () => {
   await disk.copy(current.code)
   toast('已复制房间号')
@@ -277,7 +269,10 @@ bind('confirmFolder', async () => {
   $('chooseFolder').disabled = $('confirmFolder').disabled = true
   try {
     await disk.confirm()
-    if (current === session && request === session.requestId) send(session, 'ready')
+    if (current === session && request === session.requestId) {
+      session.room.pair = request
+      send(session, 'ready')
+    }
   } catch (error) {
     if (current === session && request === session.requestId) {
       $('chooseFolder').disabled = $('confirmFolder').disabled = false
@@ -287,12 +282,13 @@ bind('confirmFolder', async () => {
 })
 bind('openFolder', () => disk.reveal())
 bind('chooseFiles', async () => {
-  const transfer = current?.transfer
+  const peer = current?.peer
+  const transfer = peer?.transfer
   if (!transfer?.available) return
   const items = await disk.pick()
-  if (transfer === current?.transfer) await transfer.enqueue(items)
+  if (peer === current?.peer) await peer.enqueue(items)
 })
-bind('pause', () => current?.transfer?.pause())
+bind('pause', () => current?.peer?.transfer?.pause())
 
 function format(bytes) {
   if (!bytes) return '0 B'
@@ -325,7 +321,7 @@ function addHistory(entry) {
   $('history').prepend(row)
 }
 
-function showTransfer(session, channel) {
+function showTransfer(session) {
   const { host } = session
   $('steps').hidden = true
   $('workspace').hidden = false
@@ -336,42 +332,37 @@ function showTransfer(session, channel) {
   $('emptyIcon').setAttribute('href', host ? '#download' : '#upload')
   $('emptyHeading').textContent = host ? '等待对方发送文件' : '可以发送文件了'
   $('emptyText').textContent = host ? '收到的文件将自动保存到已选文件夹。' : '可一次选择多个文件，选好后自动开始传输。'
-  session.failureTimer = null
-  session.transfer = new Transfer({
-    host, channel,
-    failure: message => {
-      if (current === session) leave(message)
-    },
-    update: ({ file, speed, paused, queue, available, history }) => {
-      session.active = Boolean(file)
-      if (session.active !== session.awake) {
-        session.awake = session.active
-        void disk.awake(session.active)
-      }
-      $('chooseFiles').hidden = host || !available
-      $('chooseFiles').querySelector('span').textContent = file ? '添加文件' : history.length ? '继续发送' : '选择文件'
-      $('empty').hidden = Boolean(file || history.length)
-      $('active').hidden = !file
-      const count = []
-      if (history.length) count.push('传输记录 ' + history.length)
-      if (queue.length) count.push('排队中 ' + queue.length)
-      $('count').textContent = count.join('  ·  ')
-      if (history.length > $('history').childElementCount) addHistory(history[0])
-      if (!file) return
-      $('fileName').textContent = $('fileName').title = file.name
-      const moving = file.phase === 'moving'
-      const phase = { prepare: '正在准备', checking: '检查续传位置', verify: '正在校验 SHA-256' }
-      const state = paused ? '已暂停' : host ? '正在接收' : '正在发送'
-      $('phase').textContent = moving ? state + (file.resumed ? ' · 已从 ' + format(file.resumed) + ' 续传' : '') : phase[file.phase]
-      $('pause').hidden = host || !moving
-      $('pause').textContent = paused ? '继续' : '暂停'
-      $('progress').max = file.size || 1
-      $('progress').value = file.done
-      const ratio = file.size ? file.done / file.size : Number(file.phase === 'verify')
-      $('percent').textContent = ratio > 0 && ratio < 0.01 ? '<1%' : Math.floor(100 * ratio) + '%'
-      $('bytes').textContent = format(file.done) + ' / ' + format(file.size)
-      $('speed').textContent = moving ? format(speed) + '/s' : ''
-      $('eta').textContent = speed ? estimate((file.size - file.done) / speed) : ''
-    }
-  })
+}
+
+function updateTransfer(session, { file, speed, paused, queue, available, history }) {
+  const { host } = session
+  session.active = Boolean(file)
+  if (session.active !== session.awake) {
+    session.awake = session.active
+    void disk.awake(session.active)
+  }
+  $('chooseFiles').hidden = host || !available
+  $('chooseFiles').querySelector('span').textContent = file ? '添加文件' : history.length ? '继续发送' : '选择文件'
+  $('empty').hidden = Boolean(file || history.length)
+  $('active').hidden = !file
+  const count = []
+  if (history.length) count.push('传输记录 ' + history.length)
+  if (queue.length) count.push('排队中 ' + queue.length)
+  $('count').textContent = count.join('  ·  ')
+  for (let i = history.length - $('history').childElementCount - 1; i >= 0; i--) addHistory(history[i])
+  if (!file) return
+  $('fileName').textContent = $('fileName').title = file.name
+  const moving = file.phase === 'moving'
+  const phase = { prepare: '正在准备', checking: '检查续传位置', verify: '正在校验 SHA-256' }
+  const state = paused ? '已暂停' : host ? '正在接收' : '正在发送'
+  $('phase').textContent = moving ? state + (file.resumed ? ' · 已从 ' + format(file.resumed) + ' 续传' : '') : phase[file.phase]
+  $('pause').hidden = host || !moving
+  $('pause').textContent = paused ? '继续' : '暂停'
+  $('progress').max = file.size || 1
+  $('progress').value = file.done
+  const ratio = file.size ? file.done / file.size : Number(file.phase === 'verify')
+  $('percent').textContent = ratio > 0 && ratio < 0.01 ? '<1%' : Math.floor(100 * ratio) + '%'
+  $('bytes').textContent = format(file.done) + ' / ' + format(file.size)
+  $('speed').textContent = moving ? format(speed) + '/s' : ''
+  $('eta').textContent = speed ? estimate((file.size - file.done) / speed) : ''
 }

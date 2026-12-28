@@ -98,3 +98,51 @@ test('same sampled fingerprint but changed prefix restarts at zero, corrupt payl
   })
   assert.deepEqual(await fs.readFile(destination), bytes)
 })
+
+test('resume reuses only the original picker selection until acknowledged or cleared', async t => {
+  const bytes = randomBytes(1024 * 1024)
+  const { input } = await setup(t, bytes)
+  const sender = new Files()
+  t.after(() => sender.clear())
+  const pick = async () => sender.selectFiles(async () => ({ filePaths: [input, input] }))
+  const [first, second] = await pick()
+  const meta = await sender.source(first.token)
+  await sender.abort()
+  assert.deepEqual(await sender.source(first.token), meta)
+  await sender.release(first.token)
+  await assert.rejects(sender.source(first.token), /重新选择/)
+  assert.deepEqual(await sender.source(second.token), meta)
+  await sender.clear()
+  await assert.rejects(sender.source(second.token), /重新选择/)
+
+  const [resuming, queued] = await pick()
+  await sender.source(resuming.token)
+  await sender.abort()
+  // Replace the file with the same name, size and sampled content.
+  bytes[90323] ^= 0xff
+  await fs.rename(input, input + '.old')
+  await fs.writeFile(input, bytes)
+  for (const { token } of [resuming, queued]) await assert.rejects(sender.source(token), /源文件已修改/)
+})
+
+test('clearing a session prevents late picker results or source opens from reviving it', async t => {
+  const { input } = await setup(t, randomBytes(1024))
+  const sender = new Files()
+  t.after(() => sender.clear())
+  const picker = Promise.withResolvers()
+  const late = sender.selectFiles(() => picker.promise)
+  await sender.clear()
+  picker.resolve({ filePaths: [input] })
+  assert.deepEqual(await late, [])
+
+  const pick = async () => (await sender.selectFiles(async () => ({ filePaths: [input] })))[0]
+  const first = await pick()
+  const old = assert.rejects(sender.source(first.token), /会话已结束/)
+  await sender.clear()
+  const second = await pick()
+  await sender.source(second.token)
+  await old
+  await sender.release(first.token)
+  await sender.position({ offset: 0, digest: digest('') })
+  assert.equal((await sender.read()).length, 1024)
+})

@@ -72,6 +72,7 @@ main { margin-block: auto }
 #code { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: .065em }
 footer { font-size: 13px; color: var(--muted); padding: 19px 0 24px }
 footer span { gap: 7px }
+footer .row { gap: 22px }
 footer .text { font-size: inherit }
 #room { padding: 30px 0 }
 .roomHeading { margin-bottom: 20px }
@@ -128,7 +129,37 @@ dialog p:last-child { margin: 0 }
 dialog h4 { margin-top: 16px; margin-bottom: 4px }
 dialog input { margin: 0 0 24px }
 #helpDialog .row { justify-content: space-between }
-#dismiss { padding: 5px }
+#dismiss, #netDismiss { padding: 5px }
+#diagnostics { width: min(620px, 90vw); padding: 26px 30px; font-size: 14px; font-variant-numeric: tabular-nums }
+#diagnostics .row { justify-content: flex-start }
+#netDismiss { margin-left: auto }
+#netRound { background: var(--mint); color: var(--green); border-radius: 20px; padding: 2px 10px; font-size: 12px; font-weight: 600 }
+#diagnostics small, #diagnostics dt, #diagnostics thead, #netEvents time { color: var(--muted); font-weight: 400; font-size: 13px }
+#diagnostics dd { margin: 0; font-weight: 600 }
+#diagnostics .live { color: var(--green) }
+#diagnostics .issue { color: #a9452a }
+.netStatus { display: grid; grid-template-columns: repeat(4, 1fr); background: linear-gradient(105deg,#f5fcf9,#e5f7ef); padding: 13px 0; border-radius: 14px; margin: 18px 0 12px; text-align: center }
+.netStatus div { padding: 0 8px }
+.netStatus div + div { border-left: 1px solid #d6ebe2 }
+.netStatus dt { margin-bottom: 3px }
+.netStatus dd { font-size: 15px; overflow-wrap: anywhere }
+#diagnostics table { width: 100%; border-collapse: collapse; text-align: center }
+#diagnostics th, #diagnostics td { padding: 7px 4px; font-weight: 550; border-bottom: 1px solid #e9efed }
+#diagnostics thead th { font-weight: 400 }
+#diagnostics th:first-child { text-align: left; width: 24% }
+#diagnostics th small { margin-left: 9px; font-size: 12px }
+.netChecks, .netChecks div { display: flex; justify-content: space-between; align-items: baseline; gap: 7px; flex-wrap: wrap }
+.netChecks { padding: 12px 4px 17px; border-bottom: 1px solid var(--line); margin: 0 }
+.netChecks dd { font-size: 13px }
+.netHeading { margin: 17px 0 8px }
+.netHeading h4 { margin: 0; font-size: 15px }
+.netHeading small { margin-left: auto }
+#netEvents, #netEmpty { padding: 0; margin: 0; height: clamp(115px, 21vh, 170px) }
+#netEvents { overflow: auto; list-style: none; user-select: text; overscroll-behavior: contain; overflow-anchor: none }
+#netEvents li { display: flex; align-items: baseline; gap: 14px; padding-block: 4px; line-height: 1.5 }
+#netEvents time { flex: none }
+#netEvents:empty, #netEvents:not(:empty) + #netEmpty { display: none }
+#netEmpty { display: grid; place-items: center; padding-inline: 16px; text-align: center; border-radius: 14px; background: #f7faf9 }
 @media(max-height:670px) {
   .bar { height: 62px }
   .hero img { max-height: 175px }

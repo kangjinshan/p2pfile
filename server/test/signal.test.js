@@ -188,3 +188,243 @@ test('strict control fields, data-channel SDP and direct-only ICE', () => {
     assert.ok(validMessage({ ...signal, candidate: { ...ice, candidate } }));
   }
 });
+
+async function authorize(host, guest, requestId) {
+  host.send({ type: 'approve', requestId });
+  await host.expect('approved');
+  await guest.expect('approved');
+  host.send({ type: 'ready', requestId });
+  const ready = { type: 'ready', requestId, round: 1 };
+  assert.deepEqual(await host.expect('ready'), ready);
+  assert.deepEqual(await guest.expect('ready'), ready);
+}
+
+async function recoverablePair(t, options) {
+  const { client } = await fixture(t, options);
+  const host = await client();
+  host.send({ type: 'create', v: 2, name: '房主' });
+  const { code, token: hostToken, v } = await host.expect('created');
+  assert.equal(v, 2);
+  const guest = await client();
+  guest.send({ type: 'join', v: 2, code, name: '访客' });
+  const waiting = await guest.expect('waiting');
+  const { requestId, token: guestToken } = waiting;
+  assert.deepEqual(waiting, { type: 'waiting', v: 2, code, name: '房主', requestId, token: guestToken });
+  for (const token of [hostToken, guestToken]) assert.match(token, /^[\w-]{43}$/);
+  assert.notEqual(hostToken, guestToken);
+  assert.deepEqual(await host.expect('request'), { type: 'request', requestId, name: '访客' });
+  await authorize(host, guest, requestId);
+  return { client, host, guest, code, requestId, hostToken, guestToken };
+}
+
+test('versions must match and recovery cannot skip approval or folder confirmation', async t => {
+  const { client } = await fixture(t);
+  for (const v of [undefined, 2]) {
+    const host = await client();
+    host.send({ type: 'create', name: '房主', v });
+    const { code, token } = await host.expect('created');
+    const guest = await client();
+    guest.send({ type: 'join', name: '访客', code, v: v === 2 ? undefined : 2 });
+    assert.match((await guest.expect('error')).message, /双方升级/);
+    if (!v) {
+      host.send({ type: 'ping' });
+      await host.expect('error');
+      continue;
+    }
+    guest.send({ type: 'join', name: '访客', code, v });
+    const waiting = await guest.expect('waiting');
+    const { requestId } = await host.expect('request');
+    const other = await client();
+    other.send({ type: 'resume', code, token });
+    assert.equal((await other.expect('error')).expired, true);
+    host.send({ type: 'approve', requestId });
+    await host.expect('approved');
+    await guest.expect('approved');
+    other.send({ type: 'resume', code, token: waiting.token });
+    assert.equal((await other.expect('error')).expired, true);
+    guest.send({ type: 'retry', requestId, round: 1 });
+    await guest.expect('error');
+    guest.socket.close();
+    assert.deepEqual(await host.expect('left'), { type: 'left', requestId });
+  }
+});
+
+test('ready guest can change networks while the room stays reserved, handshake and recovery timers clear', async t => {
+  const { client, host, guest, code, requestId, guestToken } = await recoverablePair(t, {
+    handshakeMs: 150, recoveryMs: 100,
+  });
+  guest.socket.terminate();
+  const away = { type: 'away', requestId };
+  assert.deepEqual(await host.expect('away'), away);
+  const third = await client();
+  third.send({ type: 'join', name: '其他人', code, v: 2 });
+  await third.expect('error');
+  host.send({ type: 'retry', requestId, round: 1 });
+  assert.deepEqual(await host.expect('away'), away);
+  for (const token of ['invalid', '0'.repeat(43)]) {
+    third.send({ type: 'resume', code, token });
+    assert.equal((await third.expect('error')).expired, true);
+  }
+  const next = await client('2001:db8::42');
+  next.send({ type: 'resume', code, token: guestToken });
+  assert.deepEqual(await next.expect('resumed'), { type: 'resumed', requestId, round: 1, online: true });
+  assert.deepEqual(await host.expect('back'), { type: 'back', requestId, round: 1 });
+  // Wait for an anonymous socket to time out. Paired sockets must outlive both timers.
+  const anonymous = await client();
+  assert.equal((await once(anonymous.socket, 'close'))[0], 1008);
+  next.send({ type: 'ping' });
+  assert.deepEqual(await next.expect('pong'), { type: 'pong' });
+  next.send({ type: 'signal', requestId, round: 1, candidate: ice });
+  assert.deepEqual((await host.expect('signal')).candidate, ice);
+});
+
+test('live socket replacement and both peers reconnecting preserve identity and round', async t => {
+  const { client, host, guest, code, requestId, hostToken, guestToken } = await recoverablePair(t);
+  host.send({ type: 'retry', requestId, round: 1 });
+  await guest.expect('restart');
+  await host.expect('restart');
+  const replacement = await client();
+  const oldClosed = once(host.socket, 'close');
+  replacement.send({ type: 'resume', code, token: hostToken });
+  const resumed = { type: 'resumed', requestId, round: 2, online: true };
+  assert.deepEqual(await replacement.expect('resumed'), resumed);
+  assert.deepEqual(await guest.expect('back'), { type: 'back', requestId, round: 2 });
+  await oldClosed;
+  const signal = { type: 'signal', requestId, round: 2, description: { type: 'answer', sdp } };
+  replacement.send(signal);
+  assert.deepEqual(await guest.expect('signal'), signal);
+  guest.socket.terminate();
+  await replacement.expect('away');
+  const closed = once(replacement.socket, 'close');
+  replacement.socket.close();
+  await closed;
+  const first = await client();
+  first.send({ type: 'resume', code, token: guestToken });
+  assert.deepEqual(await first.expect('resumed'), { ...resumed, online: false });
+  const second = await client();
+  second.send({ type: 'resume', code, token: hostToken });
+  assert.deepEqual(await second.expect('resumed'), resumed);
+  assert.deepEqual(await first.expect('back'), { type: 'back', requestId, round: 2 });
+  first.send({ type: 'retry', requestId, round: 2 });
+  for (const peer of [first, second]) assert.equal((await peer.expect('restart')).round, 3);
+});
+
+test('a valid token is bound to a single room and an attached socket cannot switch identities', async t => {
+  const { client, host, guest, code, requestId, guestToken } = await recoverablePair(t);
+  const otherHost = await client();
+  otherHost.send({ type: 'create', v: 2, name: '第二个房间' });
+  const { code: otherCode } = await otherHost.expect('created');
+  const otherGuest = await client();
+  otherGuest.send({ type: 'join', v: 2, code: otherCode, name: '第二个访客' });
+  const waiting = await otherGuest.expect('waiting');
+  await otherHost.expect('request');
+  await authorize(otherHost, otherGuest, waiting.requestId);
+  const outsider = await client();
+  outsider.send({ type: 'resume', code, token: waiting.token });
+  assert.equal((await outsider.expect('error')).expired, true);
+  otherGuest.send({ type: 'resume', code, token: guestToken });
+  await otherGuest.expect('error');
+  for (const [from, to, id] of [[guest, host, requestId], [otherGuest, otherHost, waiting.requestId]]) {
+    const message = { type: 'signal', requestId: id, round: 1, candidate: ice };
+    from.send(message);
+    assert.deepEqual(await to.expect('signal'), message);
+  }
+});
+
+test('leaving revokes the identity, guest replacement requires a fresh approval and starts round 1', async t => {
+  const { client, host, guest, code, requestId, guestToken, hostToken } = await recoverablePair(t);
+  guest.send({ type: 'leave' });
+  assert.deepEqual(await host.expect('left'), { type: 'left', requestId });
+  const next = await client();
+  next.send({ type: 'join', v: 2, name: '新访客', code });
+  const waiting = await next.expect('waiting');
+  assert.notEqual(waiting.requestId, requestId);
+  assert.notEqual(waiting.token, guestToken);
+  await host.expect('request');
+  await authorize(host, next, waiting.requestId);
+  const other = await client();
+  other.send({ type: 'resume', code, token: guestToken });
+  assert.equal((await other.expect('error')).expired, true);
+  host.send({ type: 'retry', requestId, round: 1 });
+  assert.equal((await host.expect('error')).requestId, requestId);
+  host.send({ type: 'leave' });
+  await next.expect('closed');
+  for (const token of [hostToken, waiting.token]) {
+    other.send({ type: 'resume', code, token });
+    assert.equal((await other.expect('error')).expired, true);
+  }
+});
+
+test('guest recovery timeout releases the slot, host timeout closes the room', async t => {
+  const { client, host, guest, code, requestId, guestToken, hostToken } = await recoverablePair(t, { recoveryMs: 50 });
+  guest.socket.close();
+  await host.expect('away');
+  assert.deepEqual(await host.expect('left'), { type: 'left', requestId });
+  const next = await client();
+  next.send({ type: 'resume', code, token: guestToken });
+  assert.equal((await next.expect('error')).expired, true);
+  next.send({ type: 'join', v: 2, code, name: '第二台' });
+  const waiting = await next.expect('waiting');
+  await host.expect('request');
+  await authorize(host, next, waiting.requestId);
+  host.socket.terminate();
+  await next.expect('away');
+  await next.expect('closed');
+  const late = await client();
+  late.send({ type: 'resume', code, token: hostToken });
+  assert.equal((await late.expect('error')).expired, true);
+  late.send({ type: 'join', code, v: 2, name: '迟到' });
+  await late.expect('error');
+});
+
+test('concurrent retries advance one round only, discarding stale negotiation and diagnostics', async t => {
+  const { host, guest, requestId } = await recoverablePair(t);
+  const retry = { type: 'retry', requestId, round: 1 };
+  host.send(retry);
+  guest.send(retry);
+  const restart = { type: 'restart', requestId, round: 2 };
+  assert.deepEqual(await host.expect('restart'), restart);
+  assert.deepEqual(await guest.expect('restart'), restart);
+  const signal = { type: 'signal', requestId, candidate: ice };
+  guest.send({ ...signal, round: 1 });
+  guest.send({ type: 'diagnostic', requestId, round: 1, code: 'channel' });
+  guest.send(signal);
+  await guest.expect('error');
+  guest.send({ ...signal, round: 2, candidate: { ...ice, candidate: ice.candidate.replace('typ host', 'typ relay') } });
+  await guest.expect('error');
+  const ipv6 = { ...signal, round: 2, candidate: { candidate: 'candidate:1 1 udp 1234 2001:db8::42 5341 typ host' } };
+  guest.send(ipv6);
+  assert.deepEqual(await host.expect('signal'), ipv6);
+  for (let round = 2; round <= 12; round++) {
+    host.send({ ...retry, round });
+    for (const peer of [host, guest]) assert.equal((await peer.expect('restart')).round, round + 1);
+  }
+  guest.send({ ...retry, round: 13 });
+  assert.match((await guest.expect('error')).message, /频繁/);
+});
+
+test('diagnostics accept only enumerated codes and preserve per-peer rate limits across resume', async t => {
+  const { host, guest, requestId, client, code, guestToken } = await recoverablePair(t);
+  const diagnostic = { type: 'diagnostic', requestId, round: 1, code: 'no-ipv6' };
+  for (const msg of [
+    { ...diagnostic, code: 'filename.txt' }, { ...diagnostic, file: 'abc' }, { ...diagnostic, round: 0 },
+    { type: 'retry', requestId, round: 1.5 }, { type: 'ping', payload: 'abc' },
+    { type: 'leave', data: 'abc' }, { type: 'signal', requestId, round: '1', candidate: ice },
+    { type: 'signal', requestId, round: 1, candidate: ice, extra: true },
+  ]) {
+    guest.send(msg);
+    await guest.expect('error');
+  }
+  for (let i = 0; i < 24; i++) {
+    guest.send(diagnostic);
+    assert.deepEqual(await host.expect('diagnostic'), diagnostic);
+  }
+  const resumed = await client();
+  resumed.send({ type: 'resume', code, token: guestToken });
+  await resumed.expect('resumed');
+  await host.expect('back');
+  resumed.send(diagnostic);
+  assert.match((await resumed.expect('error')).message, /频繁/);
+  host.send(diagnostic);
+  assert.deepEqual(await resumed.expect('diagnostic'), diagnostic);
+});

@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -12,8 +12,12 @@ function clientAddress(req) {
   return remote;
 }
 
+function online(peer) {
+  return peer.ws?.readyState === WebSocket.OPEN;
+}
+
 function send(peer, message) {
-  if (peer.ws.readyState !== WebSocket.OPEN) return;
+  if (!online(peer)) return;
   if (peer.ws.bufferedAmount > 256 * 1024) return peer.ws.terminate();
   peer.ws.send(JSON.stringify(message));
 }
@@ -22,12 +26,30 @@ function fail(peer, message) {
   send(peer, { type: 'error', message });
 }
 
+function expired(peer) {
+  send(peer, { type: 'error', message: '房间恢复已失效，请重新加入', expired: true });
+}
+
+function bind(peer, room) {
+  peer.room = room;
+  if (room.v !== 2) return {};
+  peer.token = randomBytes(32).toString('base64url');
+  return { v: 2, token: peer.token };
+}
+
+function unbind(peer) {
+  clearTimeout(peer.recovery);
+  peer.room = null;
+  peer.token = null;
+}
+
 function detachGuest(room) {
   clearTimeout(room.timer);
-  room.guest.room = null;
+  unbind(room.guest);
   room.guest = null;
   room.stage = null;
   room.requestId = null;
+  room.round = undefined;
 }
 
 function reject(room, expired = false) {
@@ -41,12 +63,36 @@ function reject(room, expired = false) {
 function connectGuest(room, guest, approvalMs) {
   const requestId = randomUUID();
   room.guest = guest;
-  guest.room = room;
   room.stage = 'pending';
   room.requestId = requestId;
   room.timer = setTimeout(() => reject(room, true), approvalMs);
-  send(guest, { type: 'waiting', code: room.code, requestId, name: room.host.name });
+  const identity = bind(guest, room);
+  send(guest, { type: 'waiting', code: room.code, requestId, name: room.host.name, ...identity });
   send(room.host, { type: 'request', requestId, name: guest.name });
+}
+
+function negotiate(room, peer, msg) {
+  const { host, guest, requestId, v } = room;
+  const other = peer === host ? guest : host;
+  if (v === 2 ? !msg.round : msg.type !== 'signal' || msg.round !== undefined) {
+    return fail(peer, '无效的信令消息');
+  }
+  if (msg.round !== room.round) return;
+  if (msg.type === 'retry') {
+    if (!online(other)) return send(peer, { type: 'away', requestId });
+    if (limited(room, 'retries', 12)) return fail(peer, '重试过于频繁，请稍后再试');
+    const restart = { type: 'restart', requestId, round: ++room.round };
+    send(host, restart);
+    send(guest, restart);
+    return;
+  }
+  if (msg.type === 'diagnostic' && limited(peer, 'diagnostics', 24)) {
+    return fail(peer, '诊断消息过于频繁');
+  }
+  if (msg.description && limited(peer, 'descriptions', v === 2 ? 16 : 12)) {
+    return fail(peer, '连接请求过于频繁');
+  }
+  send(other, msg);
 }
 
 function route(peer, msg) {
@@ -56,8 +102,8 @@ function route(peer, msg) {
     return send(peer, { type: 'error', requestId, message: '此请求已失效' });
   }
   const { host, guest, stage } = room;
-  if (type === 'signal' && stage === 'ready') {
-    return send(peer === host ? guest : host, msg);
+  if (stage === 'ready' && ['signal', 'retry', 'diagnostic'].includes(type)) {
+    return negotiate(room, peer, msg);
   }
   if (peer !== host) return fail(peer, '请等待房主确认');
   if (stage === 'pending' && type === 'reject') return reject(room);
@@ -68,28 +114,58 @@ function route(peer, msg) {
     send(guest, { type: 'approved', requestId, name: host.name });
   } else if (stage === 'approved' && type === 'ready') {
     room.stage = 'ready';
-    send(host, { type: 'ready', requestId });
-    send(guest, { type: 'ready', requestId });
+    const ready = { type: 'ready', requestId };
+    if (room.v === 2) ready.round = room.round = 1;
+    send(host, ready);
+    send(guest, ready);
   } else {
     fail(peer, '当前房间状态不允许此操作');
   }
 }
 
-function disconnect(rooms, peer) {
+function leave(rooms, peer) {
   const room = peer.room;
   if (!room) return;
   const { host, guest, requestId } = room;
-  if (peer === host) {
+  if (peer === host || !online(host)) {
     rooms.delete(room.code);
+    unbind(host);
     if (guest) {
       detachGuest(room);
-      send(guest, { type: 'closed' });
-      guest.ws.close();
+      if (guest !== peer) {
+        send(guest, { type: 'closed' });
+        guest.ws?.close();
+      }
     }
   } else {
     detachGuest(room);
     send(host, { type: 'left', requestId });
   }
+}
+
+function disconnect(rooms, peer, recoveryMs) {
+  const room = peer.room;
+  peer.ws = null;
+  if (room?.v !== 2 || room.stage !== 'ready') return leave(rooms, peer);
+  peer.recovery = setTimeout(() => leave(rooms, peer), recoveryMs);
+  send(peer === room.host ? room.guest : room.host, { type: 'away', requestId: room.requestId });
+}
+
+function resume(ws, room, token) {
+  if (room?.v !== 2 || room.stage !== 'ready') return expired(ws.peer);
+  const { host, guest, requestId, round } = room;
+  const key = Buffer.from(token);
+  const peer = [host, guest].find(p => timingSafeEqual(Buffer.from(p.token), key));
+  if (!peer) return expired(ws.peer);
+  const other = peer === host ? guest : host;
+  clearTimeout(peer.recovery);
+  // Replace the socket on the same identity before closing the superseded transport.
+  const previous = peer.ws;
+  ws.peer = peer;
+  peer.ws = ws;
+  previous?.close();
+  send(peer, { type: 'resumed', requestId, round, online: online(other) });
+  send(other, { type: 'back', requestId, round });
 }
 
 function limited(counter, key, max) {
@@ -102,7 +178,7 @@ function limited(counter, key, max) {
   return count > max;
 }
 
-export function createSignalServer({ approvalMs = 90_000 } = {}) {
+export function createSignalServer({ approvalMs = 90_000, recoveryMs = 300_000, handshakeMs = 60_000 } = {}) {
   const rooms = new Map();
   const visitors = new Map();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: false });
@@ -115,43 +191,49 @@ export function createSignalServer({ approvalMs = 90_000 } = {}) {
     }
   });
 
-  function receive(peer, msg) {
-    if (!validMessage(msg)) return fail(peer, '无效的信令消息');
-    if (msg.type === 'signal' && msg.description && limited(peer, 'descriptions', 12)) {
-      return fail(peer, '连接请求过于频繁');
+  function receive(ws, ipCounter, msg) {
+    const { peer } = ws;
+    if (!validMessage(msg)) return msg?.type === 'resume' ? expired(peer) : fail(peer, '无效的信令消息');
+    if (msg.type === 'leave' || msg.type === 'ping') {
+      if (peer.room?.v !== 2) return fail(peer, '无效的信令消息');
+      if (msg.type === 'ping') return send(peer, { type: 'pong' });
+      leave(rooms, peer);
+      return ws.close();
     }
-    if (msg.type !== 'create' && msg.type !== 'join') return route(peer, msg);
+    if (!['create', 'join', 'resume'].includes(msg.type)) return route(peer, msg);
     if (peer.room) return fail(peer, '请先退出当前房间');
-    if (limited(peer.ipCounter, 'attempts', 30)) return fail(peer, '操作过于频繁，请稍后再试');
+    if (limited(ipCounter, 'attempts', 30)) return fail(peer, '操作过于频繁，请稍后再试');
+    if (msg.type === 'resume') return resume(ws, rooms.get(msg.code), msg.token);
     peer.name = msg.name.trim();
     if (msg.type === 'create') {
+      if (rooms.size >= 1024) return fail(peer, '房间已满，请稍后再试');
       let code;
       do {
         code = String(randomInt(10_000_000, 100_000_000));
       } while (rooms.has(code));
-      peer.room = { host: peer, code };
-      rooms.set(code, peer.room);
-      return send(peer, { type: 'created', code });
+      const room = { host: peer, code, v: msg.v };
+      rooms.set(code, room);
+      return send(peer, { type: 'created', code, ...bind(peer, room) });
     }
     const room = rooms.get(msg.code);
-    if (!room || room.guest) return fail(peer, '房间不存在或已有人加入');
+    if (!room || room.guest || !online(room.host)) return fail(peer, '房间不存在或已有人加入');
+    if (msg.v !== room.v) return fail(peer, '客户端版本不同，请双方升级到最新版本');
     connectGuest(room, peer, approvalMs);
   }
 
   function handleConnection(ws, ipCounter) {
-    const peer = { ws, ipCounter };
-    const idle = setTimeout(() => {
-      if (!peer.room) ws.close(1008);
-    }, 60_000);
+    ws.peer = { ws };
+    const idle = setTimeout(() => ws.close(1008), handshakeMs);
     ws.alive = true;
     ws.on('pong', () => { ws.alive = true; });
     ws.on('error', () => ws.terminate());
     ws.on('close', () => {
       clearTimeout(idle);
-      disconnect(rooms, peer);
+      if (ws.peer.ws === ws) disconnect(rooms, ws.peer, recoveryMs);
     });
     ws.on('message', (data, binary) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      const { peer } = ws;
+      if (ws.readyState !== WebSocket.OPEN || peer.ws !== ws) return;
       if (binary || limited(peer, 'messages', 180)) {
         fail(peer, binary ? '不接受二进制消息' : '消息过于频繁');
         return ws.close(1008);
@@ -162,7 +244,8 @@ export function createSignalServer({ approvalMs = 90_000 } = {}) {
       } catch {
         return fail(peer, '无效的消息格式');
       }
-      receive(peer, msg);
+      receive(ws, ipCounter, msg);
+      if (ws.peer.room) clearTimeout(idle);
     });
   }
 
@@ -193,6 +276,11 @@ export function createSignalServer({ approvalMs = 90_000 } = {}) {
 
   server.on('close', () => clearInterval(heartbeat));
   server.shutdown = async () => {
+    for (const room of rooms.values()) {
+      if (room.guest) detachGuest(room);
+      unbind(room.host);
+    }
+    rooms.clear();
     for (const ws of wss.clients) ws.terminate();
     await Promise.all([
       new Promise(resolve => wss.close(resolve)),

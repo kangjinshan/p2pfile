@@ -33,6 +33,8 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix server
       - run: npm test
+      - name: Verify direct transfer and automatic recovery in two local clients
+        run: npm run test:e2e
       - run: npm run package -- ${{ matrix.target }}
       - name: Launch the packaged client from the ZIP
         run: node test/release.mjs ${{ matrix.target }}
@@ -78,7 +80,9 @@ jobs:
 
           Windows 请完整解压文件夹并运行 P2PFile.exe。Mac 请解压后打开 P2PFile.app。Windows 版未签名，Mac 版为临时签名，未经 Apple 公证，首次打开时系统可能提示安全警告。
 
-          接收方创建房间并分享 8 位房间号。发送方加入后，房主核对识别码并确认保存目录。发送方选择文件即开始直传，可暂停并查看速度。中断后，重新连接并选择原目录和原文件即可续传。
+          请两端都更新到 1.1 版，旧版房间与新版互相独立。接收方创建房间并分享 8 位房间号。发送方加入后，房主核对识别码并确认保存目录。发送方选择文件即开始直传。
+
+          优先尝试公网 IPv6。两端可在「网络诊断」查看路径、探测结果和失败原因。断网后请保持应用打开，5 分钟内重新直连会自动校验并续传。主动退出或配对过期后，请重新连接并选择原目录和原文件。
 
           文件通过 WebRTC 加密直传，服务器仅协助建房和连接。网络不允许直连时，传输会停止。
           NOTES

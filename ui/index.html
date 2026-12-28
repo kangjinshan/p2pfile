@@ -25,6 +25,7 @@
     <symbol id="link" viewBox="0 0 24 24"><path d="m14 6 2-2a4 4 0 0 1 6 6l-4.5 4.5a4 4 0 0 1-6 0m-1.5 3.5-2 2a4 4 0 0 1-6-6l4.5-4.5a4 4 0 0 1 6 0m-4.5 6 8-8"/></symbol>
     <symbol id="bolt" viewBox="0 0 24 24"><path d="M14 2 3 14h8l-1 8 11-12h-8z"/></symbol>
     <symbol id="resume" viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 1 6M4 5v6h6m2-4v5l3 2"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
   </svg>
   <header>
     <div class="bar">
@@ -128,7 +129,10 @@
 
   <footer>
     <span><svg><use href="#lock"/></svg>文件在两台设备间加密直传，不经过服务器</span>
-    <button id="help" class="text"><svg><use href="#question"/></svg>使用帮助</button>
+    <div class="row">
+      <button id="diagnose" class="text" aria-haspopup="dialog" aria-controls="diagnostics"><svg><use href="#pulse"/></svg>网络诊断</button>
+      <button id="help" class="text"><svg><use href="#question"/></svg>使用帮助</button>
+    </div>
   </footer>
   <div id="toast" role="status" hidden></div>
 
@@ -143,16 +147,50 @@
       </div>
     </form>
   </dialog>
+  <dialog id="diagnostics" aria-labelledby="netTitle">
+    <div class="row">
+      <h3 id="netTitle">网络诊断</h3>
+      <span id="netRound" hidden></span>
+      <button class="text" id="netDismiss" aria-label="关闭网络诊断" autofocus><svg><use href="#close"/></svg></button>
+    </div>
+    <dl class="netStatus">
+      <div title="用于加入房间和交换连接参数。文件始终在两台设备间直传。"><dt>房间信令</dt><dd id="netSignal"></dd></div>
+      <div><dt>设备连接</dt><dd id="netState"></dd></div>
+      <div><dt>ICE 协商</dt><dd id="netIce"></dd></div>
+      <div><dt>直连路径</dt><dd id="netPath"></dd></div>
+    </dl>
+    <table aria-label="两台设备的候选地址数量">
+      <thead>
+        <tr><th scope="col">候选地址</th><th scope="col">公网 IPv6</th><th scope="col">IPv4</th><th scope="col">本地 mDNS</th><th scope="col">STUN 映射</th></tr>
+      </thead>
+      <tbody>
+        <tr id="netLocal"><th scope="row">本机<small></small></th><td></td><td></td><td></td><td></td></tr>
+        <tr id="netRemote"><th scope="row">对方<small></small></th><td></td><td></td><td></td><td></td></tr>
+      </tbody>
+    </table>
+    <dl class="netChecks">
+      <div><dt>探测请求</dt><dd id="netRequests"></dd></div>
+      <div><dt>收到响应</dt><dd id="netResponses"></dd></div>
+      <div><dt>往返延迟</dt><dd id="netRtt"></dd></div>
+      <div title="STUN 用于发现公网地址。701 表示部分网络接口无法访问 STUN 服务，已建立的直连仍可使用。"><dt>STUN 探测</dt><dd id="netStun"></dd></div>
+    </dl>
+    <div class="row netHeading">
+      <h4>连接记录</h4>
+      <small>最近 12 条 · 仅保留在内存中</small>
+    </div>
+    <ol id="netEvents" aria-live="polite" aria-relevant="additions" aria-label="连接记录"></ol>
+    <p id="netEmpty">创建或加入房间后，可在这里查看连接进度和重试原因。</p>
+  </dialog>
   <dialog id="helpDialog">
     <div class="row"><h3>如何直传文件</h3><button id="dismiss" class="text" aria-label="关闭"><svg><use href="#close"/></svg></button></div>
     <h4>接收方先创建房间</h4>
-    <p>私下分享 8 位房间号。对方申请后，核对两端显示的识别码，允许加入并确认保存位置。仅允许你信任的设备加入。</p>
+    <p>请两端都使用 1.1 版。私下分享 8 位房间号，核对两端的识别码，允许信任的设备加入并确认保存位置。</p>
     <h4>发送方加入后选择文件</h4>
     <p>可以一次多选，选择后自动发送。接收方无需逐个确认，同名文件会自动编号。传输期间请保持电脑唤醒。</p>
     <h4>断开后怎样续传？</h4>
-    <p>重新连接，接收方选择原文件夹，发送方重新选取原文件。两端会校验已传部分，从上次写入的位置继续。未完成的数据保留在接收目录的 .p2pfile-parts 中。</p>
+    <p>请两端都留在房间内。5 分钟内网络恢复并重新直连后，会自动校验并续传。主动退出或房间过期后，请重新配对，接收方选原文件夹，发送方重选原文件。未完成的数据保留在接收目录的 .p2pfile-parts 中。</p>
     <h4>为什么会连接失败？</h4>
-    <p>服务器只协助建房和连接。若网络限制了直连，请尝试连接同一局域网、切换网络或检查防火墙。应用不会改用服务器传文件。</p>
+    <p>加入房间后，两台设备还需建立直连，优先尝试公网 IPv6。若无法直连，请查看“网络诊断”，检查防火墙或切换到同一局域网。服务器只协助建房和连接，不中转文件。</p>
   </dialog>
 </body>
 </html>

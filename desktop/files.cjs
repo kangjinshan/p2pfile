@@ -7,6 +7,15 @@ const { openSource, openSink } = require('./storage.cjs')
 
 const BLOCK = 1024 * 1024
 
+// The sampled content fingerprint identifies a potential partial file, not
+// permission to send a replacement (or a changed, previously queued file).
+async function checkSelection({ filename, stat }) {
+  const current = await fs.lstat(filename, { bigint: true })
+  if (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(field => current[field] !== stat[field])) {
+    throw new Error('源文件已修改，请重新选择')
+  }
+}
+
 // Only native picker results become capabilities. The renderer cannot supply an
 // arbitrary path to a read, write or reveal operation.
 class Files {
@@ -41,16 +50,20 @@ class Files {
     const generation = this.#generation
     const result = await dialog()
     if (result.canceled || generation !== this.#generation) return []
-    return result.filePaths.map(filename => {
+    const selections = await Promise.all(result.filePaths.map(async filename => ({
+      filename, stat: await fs.lstat(filename, { bigint: true })
+    })))
+    if (generation !== this.#generation) return []
+    return selections.map(selection => {
       const token = randomUUID()
-      this.#paths.set(token, filename)
-      return { token, name: path.basename(filename) }
+      this.#paths.set(token, selection)
+      return { token, name: path.basename(selection.filename) }
     })
   }
 
-  async #open(kind, create) {
+  async #open(kind, create, selection) {
     if (this.#active) throw new Error('上一个文件尚未结束')
-    const record = this.#active = { kind, position: 0 }
+    const record = this.#active = { kind, selection, position: 0 }
     try {
       const handle = await create()
       if (record !== this.#active) {
@@ -72,11 +85,30 @@ class Files {
   }
 
   async source(token) {
-    const filename = this.#paths.get(token)
-    if (!filename) throw new Error('请重新选择发送文件')
-    this.#paths.delete(token)
-    const record = await this.#open('source', () => openSource(filename))
+    const selection = this.#paths.get(token)
+    if (!selection) throw new Error('请重新选择发送文件')
+    const record = await this.#open('source', async () => {
+      await checkSelection(selection)
+      if (this.#active?.selection !== selection) throw new Error('会话已结束')
+      const handle = await openSource(selection.filename)
+      try {
+        await checkSelection(selection)
+        return handle
+      } catch (error) {
+        await handle.close()
+        throw error
+      }
+    }, selection)
     return record.handle.meta
+  }
+
+  // A lost completion receipt may require reopening this exact selection.
+  // Retire its capability on acknowledgment, or all capabilities on clear().
+  async release(token) {
+    const selection = this.#paths.get(token)
+    if (!selection) return
+    this.#paths.delete(token)
+    if (this.#active?.selection === selection) await this.abort()
   }
 
   async position({ offset, digest }) {
@@ -95,6 +127,8 @@ class Files {
   async read() {
     const record = this.#get('source')
     const data = await record.handle.read(record.position, BLOCK)
+    await checkSelection(record.selection)
+    if (record !== this.#active) throw new Error('会话已结束')
     record.hash.update(data)
     record.position += data.length
     return data
@@ -103,6 +137,8 @@ class Files {
   async seal() {
     const record = this.#get('source')
     if (record.position !== record.handle.meta.size) throw new Error('源文件未读完')
+    await checkSelection(record.selection)
+    if (record !== this.#active) throw new Error('会话已结束')
     const digest = record.hash.digest('hex')
     await this.abort()
     return digest

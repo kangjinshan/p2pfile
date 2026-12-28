@@ -2,6 +2,14 @@
 const only = (obj, ...keys) => obj && typeof obj === 'object' && !Array.isArray(obj)
   && Object.keys(obj).every(key => keys.includes(key));
 
+const diagnostics = new Set([
+  'no-candidates', 'no-ipv4', 'no-ipv6', 'no-response', 'ice-failed', 'handshake',
+  'channel', 'timeout', 'source', 'disk', 'integrity', 'protocol', 'stun', 'offline',
+]);
+const validCode = value => typeof value === 'string' && /^\d{8}$/.test(value);
+const validId = value => typeof value === 'string' && value.length === 36;
+const validRound = value => Number.isSafeInteger(value) && value > 0;
+
 function validName(value) {
   return typeof value === 'string' && value.length <= 64 && value.trim()
     && !/[\p{Cc}\p{Bidi_Control}]/u.test(value);
@@ -45,18 +53,29 @@ function validDescription(description) {
 export function validMessage(msg) {
   switch (msg?.type) {
     case 'create':
-      return only(msg, 'type', 'name') && validName(msg.name);
     case 'join':
-      return only(msg, 'type', 'name', 'code') && validName(msg.name)
-        && typeof msg.code === 'string' && /^\d{8}$/.test(msg.code);
+      return (msg.v === undefined || msg.v === 2) && validName(msg.name)
+        && (msg.type === 'create' ? only(msg, 'type', 'name', 'v')
+          : only(msg, 'type', 'name', 'code', 'v') && validCode(msg.code));
+    case 'resume':
+      return only(msg, 'type', 'code', 'token') && validCode(msg.code)
+        && typeof msg.token === 'string' && /^[\w-]{43}$/.test(msg.token);
+    case 'ping':
+    case 'leave':
+      return only(msg, 'type');
     case 'approve':
     case 'reject':
     case 'ready':
-      return only(msg, 'type', 'requestId') && typeof msg.requestId === 'string' && msg.requestId.length === 36;
+      return only(msg, 'type', 'requestId') && validId(msg.requestId);
+    case 'retry':
+      return only(msg, 'type', 'requestId', 'round') && validId(msg.requestId) && validRound(msg.round);
+    case 'diagnostic':
+      return only(msg, 'type', 'requestId', 'round', 'code') && validId(msg.requestId)
+        && validRound(msg.round) && diagnostics.has(msg.code);
     case 'signal':
-      return typeof msg.requestId === 'string' && msg.requestId.length === 36 && (
-        (only(msg, 'type', 'requestId', 'description') && validDescription(msg.description))
-        || (only(msg, 'type', 'requestId', 'candidate') && validIce(msg.candidate))
+      return validId(msg.requestId) && (msg.round === undefined || validRound(msg.round)) && (
+        (only(msg, 'type', 'requestId', 'round', 'description') && validDescription(msg.description))
+        || (only(msg, 'type', 'requestId', 'round', 'candidate') && validIce(msg.candidate))
       );
     default:
       return false;

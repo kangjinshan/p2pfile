@@ -8,6 +8,7 @@ import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { _electron as electron } from 'playwright-core'
 import { createSignalServer } from '../server/signal.js'
+import { validMessage } from '../server/protocol.js'
 
 const root = resolve(import.meta.dirname, '..')
 const temp = await fs.mkdtemp(join(tmpdir(), 'p2pfile-e2e-'))
@@ -17,6 +18,8 @@ const empty = join(temp, '空文件.dat')
 const large = join(temp, 'sample.bin')
 const size = 128 * 1024 * 1024 + 271
 const live = process.env.P2PFILE_LIVE === '1'
+const dropIce = process.env.P2PFILE_DROP_ICE === '1'
+const dropReady = process.env.P2PFILE_DROP_READY === '1'
 const hostExe = process.env.P2PFILE_EXE
 const guestExe = process.env.P2PFILE_GUEST_EXE || hostExe
 if ((hostExe || guestExe) && !live) throw new Error('打包版本只连接线上服务，请指定 P2PFILE_LIVE=1')
@@ -28,7 +31,6 @@ const apps = []
 const pages = []
 const errors = []
 let signalBytes = 0
-let guestSocket
 
 async function sha256(filename) {
   const hash = createHash('sha256')
@@ -44,45 +46,97 @@ async function launch(role) {
   apps.push(app)
   const page = await app.firstWindow()
   console.log(role, await app.evaluate(({ app }) => ({ arch: process.arch, packaged: app.isPackaged })))
-  // Only replace the native file picker. All IPC, WebRTC, storage and protocol
-  // code runs in real Electron processes, with separate user-data directories.
+  // Real IPC, WebRTC and storage, with separate user-data directories.
   await app.evaluate(({ dialog }, { output, note, empty, large }) => {
-    let first = true
+    let selections = 0
     dialog.showOpenDialog = async (_window, { properties }) => {
+      if (++selections > 2) throw new Error('自动恢复时不应再次选择文件或目录')
       if (properties.includes('openDirectory')) return { canceled: false, filePaths: [output] }
-      const filePaths = first ? [note, empty, large] : [large]
-      first = false
+      const filePaths = selections === 1 ? [note, empty, large] : [large]
       return { canceled: false, filePaths }
     }
   }, { output, note, empty, large })
   pages.push(page)
   page.setDefaultTimeout(35_000)
   page.on('pageerror', error => errors.push(role + ': ' + error.message))
+  await page.locator('#device').waitFor()
+  if (dropIce) await page.evaluate(() => {
+    // Suppress trickled candidates until the first ICE timeout. The real
+    // connection, timers, diagnosis, retry and subsequent rounds run normally.
+    let blocked = true
+    const send = WebSocket.prototype.send
+    WebSocket.prototype.send = function (data) {
+      const msg = JSON.parse(data)
+      if (msg.round > 1) blocked = false
+      if (!blocked || !msg.candidate) send.call(this, data)
+    }
+  })
   page.on('websocket', socket => {
-    if (live && socket.url() !== 'wss://jinshanweb.com/p2pfile/ws') errors.push('信令地址异常')
+    if (live && socket.url() !== 'wss://jinshanweb.com/p2pfile/v2/ws') errors.push('信令地址异常')
     socket.on('framesent', ({ payload }) => {
       signalBytes += Buffer.byteLength(payload)
-      if (typeof payload !== 'string' || [note, empty, large].some(file => payload.includes(basename(file)))) {
-        errors.push('检测到二进制数据或文件名进入信令')
+      if (typeof payload !== 'string' || !validMessage(JSON.parse(payload)) ||
+          /\b[a-f0-9]{64}\b/i.test(payload) || [note, empty, large].some(file => payload.includes(basename(file)))) {
+        errors.push('信令包含无效消息、文件数据、摘要或文件名')
       }
     })
   })
+  if (role === 'guest') await page.evaluate(loseReady => {
+    // Observe the real transports so the test can interrupt them without
+    // faking ICE events, transfer state, filesystem operations, or server replies.
+    const link = window.testLink = { resumes: 0, starts: [] }
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) {
+        super(...args)
+        link.socket = this
+        this.addEventListener('message', event => {
+          const { type } = JSON.parse(event.data)
+          if (type === 'resumed') link.resumes++
+          if (loseReady && type === 'ready') {
+            loseReady = false
+            event.stopImmediatePropagation()
+            this.close()
+          }
+        })
+      }
+    }
+    const send = RTCDataChannel.prototype.send
+    RTCDataChannel.prototype.send = function (data) {
+      send.call(this, data)
+      if (typeof data !== 'string' || !data.startsWith('{')) return
+      const message = JSON.parse(data)
+      if (message.type === 'start') {
+        link.channel = this
+        link.starts.push(message.offset)
+        if (link.interrupt) this.addEventListener('message', event => {
+          if (!link.interrupt || typeof event.data !== 'string' || !event.data.startsWith('{')) return
+          const ack = JSON.parse(event.data)
+          if (ack.type !== 'ack' || ack.offset <= message.offset) return
+          link.interrupt = false
+          link.cut = { bytes: ack.offset, resumes: link.resumes, starts: link.starts.length, manual: message.offset }
+          link.socket.close()
+          this.close()
+        })
+      }
+    }
+  }, dropReady)
   return page
 }
 
-async function progress(page, after) {
-  const result = await page.waitForFunction(({ size, after }) => {
+async function progress(page, after, action) {
+  const result = await page.waitForFunction(({ size, after, action }) => {
     const progress = document.querySelector('#progress')
     const speed = document.querySelector('#speed')?.textContent.trim()
     if (progress?.max === size && progress.value > after && progress.value < size && /[1-9]/.test(speed)) {
-      return { bytes: progress.value, speed }
+      const result = { bytes: progress.value, speed }
+      if (action) document.getElementById(action).click()
+      return result
     }
-  }, { size, after })
+  }, { size, after, action })
   return result.jsonValue()
 }
 
 async function checkPause(guest) {
-  await guest.locator('#pause').click()
   await guest.locator('#pause').filter({ hasText: '继续' }).waitFor()
   const read = () => guest.locator('#progress').evaluate(p => p.value)
   // Let already buffered SCTP packets and disk acknowledgements drain.
@@ -92,17 +146,31 @@ async function checkPause(guest) {
     const current = await read()
     assert.ok(current > 0 && current < size, '暂停时进度应保留在文件中间')
     if (current === previous) {
+      await guest.waitForFunction(() => window.testLink.resumes > window.testLink.atCut)
+      assert.ok(await guest.evaluate(() => window.testLink.channel === window.testLink.original &&
+        window.testLink.channel.readyState === 'open'), '单独丢失信令不应重启数据通道')
       await guest.locator('#pause').click()
-      return progress(guest, current)
+      return progress(guest, current, 'leave')
     }
     previous = current
   }
   assert.fail('暂停后进度仍在增加')
 }
 
+async function interruptTransfer(guest, offset) {
+  // Trigger on a real write ACK. UI refreshes can skip the last few MiB.
+  const cut = await guest.waitForFunction(() => window.testLink.cut).then(handle => handle.jsonValue())
+  assert.equal(cut.manual, offset, '手动重新加入应从原断点开始')
+  const auto = await guest.waitForFunction(({ starts, resumes }) => {
+    const link = window.testLink
+    if (link.resumes > resumes && link.starts.length > starts) return { offset: link.starts[starts] }
+  }, cut, { timeout: 120_000 }).then(handle => handle.jsonValue())
+  assert.ok(auto.offset >= cut.bytes && auto.offset < size, '自动重连应从已确认的非零位置继续')
+  console.log('中断信令和数据通道后自动续传', { acknowledged: cut.bytes, recovered: auto.offset })
+}
+
 async function run() {
   if (server) {
-    server.on('upgrade', (_req, socket) => { guestSocket = socket })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     env.P2PFILE_SIGNAL = 'ws://127.0.0.1:' + server.address().port + '/ws'
@@ -142,6 +210,7 @@ async function run() {
     assert.ok(!await pick.isVisible() || !await pick.isEnabled(), '目录确认前不能选文件')
     await host.locator('#confirmFolder').click()
     await pick.waitFor()
+    console.log('直连路径', await host.locator('#netPath').textContent(), await guest.locator('#netPath').textContent())
     const paths = await Promise.all([host, guest].map(page => page.locator('#status').getAttribute('title')))
     for (const route of paths) assert.match(route, /^WebRTC · (host|srflx|prflx) ↔ (host|srflx|prflx)$/)
     console.log('两端 ICE 路径', paths)
@@ -153,19 +222,38 @@ async function run() {
   await guest.locator('#code').waitFor()
   console.log('房主拒绝后可重新加入')
   await approveAndSend()
+  if (dropReady) {
+    assert.equal(await guest.evaluate(() => window.testLink.resumes), 1)
+    console.log('目录确认回执丢失后原配对自动恢复')
+  }
+  if (dropIce) {
+    for (const page of [host, guest]) {
+      assert.equal(await page.locator('#netRound').textContent(), '第 2 轮')
+      const events = await page.locator('#netEvents').textContent()
+      assert.match(events, /未收到对方的网络地址/)
+      assert.match(events, /对方报告/)
+    }
+    console.log('首轮无 ICE 候选，双方已显示原因并自动重试成功')
+  }
   const moving = await progress(guest, 0)
+  await guest.evaluate(() => {
+    window.testLink.original = window.testLink.channel
+    window.testLink.atCut = window.testLink.resumes
+    window.testLink.socket.close()
+  })
+  await progress(guest, moving.bytes, 'pause')
   if (process.env.P2PFILE_SCREENSHOTS) {
     await fs.mkdir(join(root, '.tmp'), { recursive: true })
     await guest.screenshot({ path: join(root, '.tmp/sending.png'), scale: 'css' })
   }
-  const resumed = await checkPause(guest)
-  console.log('多文件自动传输、实时速度、暂停后继续', moving, resumed)
   await host.locator('#history .item').filter({ hasText: basename(empty) }).waitFor()
   assert.equal(await fs.readFile(join(output, basename(note)), 'utf8'), '保留原文件')
   assert.equal(await sha256(join(output, '会议纪要 (1).txt')), await sha256(note))
   assert.equal(await sha256(join(output, basename(empty))), await sha256(empty))
 
-  await guest.locator('#leave').click()
+  const resumed = await checkPause(guest)
+  console.log('单独中断信令后原直连继续传输，信令自动恢复')
+  console.log('多文件自动传输、实时速度、暂停后继续', moving, resumed)
   await guest.locator('#code').waitFor()
   await host.locator('#workspace').waitFor({ state: 'hidden' })
   await host.locator('#roomCode').waitFor()
@@ -178,20 +266,27 @@ async function run() {
   assert.ok(offset >= resumed.bytes && offset < size, '断开时保留已写入的部分文件')
 
   const start = performance.now()
+  await guest.evaluate(() => { window.testLink.interrupt = true })
   await approveAndSend()
-  if (server) {
-    await progress(guest, offset)
-    guestSocket.destroy()
-    console.log('已切断发送方的信令连接，文件继续通过直连传输')
-  }
+  await interruptTransfer(guest, offset)
   for (const page of [host, guest]) {
     const item = page.locator('#history .item').filter({ hasText: basename(large) }).filter({ hasText: '续传' })
     await item.waitFor({ timeout: 120_000 })
     assert.match(await item.innerText(), /平均 .*B\/s/)
+    await page.locator('#diagnose').click()
+    await page.locator('#diagnostics').waitFor()
+    const round = await page.locator('#netRound').innerText()
+    assert.ok(Number(round.match(/\d+/)?.[0]) >= 2, '恢复后两端都应显示新一轮 ICE')
+    const events = await page.locator('#netEvents').innerText()
+    assert.ok(events.trim() && !events.includes(code) && !events.includes(basename(large)), '诊断应有记录且不含房间号或文件名')
+    if (process.env.P2PFILE_SCREENSHOTS && page === guest) {
+      await guest.screenshot({ path: join(root, '.tmp/diagnostics.png'), scale: 'css' })
+    }
   }
   console.log('含重新进房确认及校验的耗时', ((performance.now() - start) / 1000).toFixed(2), 's')
   const hash = await sha256(large)
   assert.equal(await sha256(join(output, basename(large))), hash)
+  assert.deepEqual((await fs.readdir(output)).filter(name => name.startsWith('sample')), [basename(large)])
   assert.deepEqual(await fs.readdir(parts), [])
   assert.deepEqual(errors, [])
   assert.ok(signalBytes > 0 && signalBytes < size / 100, '信令流量应远小于文件数据')

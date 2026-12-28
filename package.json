@@ -1,7 +1,7 @@
 {
   "name": "p2pfile",
   "productName": "P2PFile",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "通过房间号在两台电脑之间直传文件",
   "private": true,
   "main": "desktop/main.cjs",
