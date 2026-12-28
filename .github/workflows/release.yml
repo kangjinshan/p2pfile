@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: win32-x64
+          - os: macos-15
+            target: darwin-arm64
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm ci --prefix server
+      - run: npm test
+      - run: npm run package -- ${{ matrix.target }}
+      - name: Launch the packaged client from the ZIP
+        run: node test/release.mjs ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/P2PFile-*-${{ matrix.target }}.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish verified archives and SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          version=$(jq -er '.version' ../package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          win="P2PFile-$version-win32-x64.zip"
+          mac="P2PFile-$version-darwin-arm64.zip"
+          unzip -tq "$win"
+          unzip -tq "$mac"
+          sha256sum "$win" "$mac" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version"
+          gh release create "v$version" "$win" "$mac" SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "P2PFile v$version" --notes-file - <<NOTES
+          **[下载 Windows x64]($base/$win)** · **[下载 Apple 芯片 Mac]($base/$mac)** · [SHA-256 校验值]($base/SHA256SUMS.txt)
+
+          Windows 请完整解压文件夹并运行 P2PFile.exe。Mac 请解压后打开 P2PFile.app。Windows 版未签名，Mac 版为临时签名，未经 Apple 公证，首次打开时系统可能提示安全警告。
+
+          接收方创建房间并分享 8 位房间号。发送方加入后，房主核对识别码并确认保存目录。发送方选择文件即开始直传，可暂停并查看速度。中断后，重新连接并选择原目录和原文件即可续传。
+
+          文件通过 WebRTC 加密直传，服务器仅协助建房和连接。网络不允许直连时，传输会停止。
+          NOTES
