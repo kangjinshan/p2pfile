@@ -36,7 +36,8 @@ export class Room {
       if (typeof msg?.type !== 'string') return lost('房间服务响应无效')
       if (!this.ready) {
         if (msg.type === 'error') {
-          if (this.pair && !msg.expired) return lost(msg.message)
+          if (!this.pair) return this.receive(msg)
+          if (!msg.expired) return lost(msg.message)
           return this.expired(msg.message)
         }
         if (this.pair) {

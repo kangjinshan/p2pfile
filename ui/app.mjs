@@ -1,9 +1,11 @@
 import { Room } from './room.mjs'
+import { bindRoomCode } from './room-code.mjs'
 import { Peer } from './peer.mjs'
 import { diagnostics as net } from './diagnostics.mjs'
 
 const $ = id => document.getElementById(id)
 const config = await disk.config()
+$('version').textContent = 'v' + config.version
 const saved = localStorage.getItem('device') || config.platform + ' · ' + crypto.randomUUID().slice(0, 4).toUpperCase()
 $('device').textContent = saved
 localStorage.setItem('device', saved)
@@ -39,18 +41,23 @@ $('nameForm').onsubmit = event => {
 }
 
 function formState() {
-  $('join').disabled = Boolean(current) || $('code').value.replace(/\s/g, '').length !== 8
+  $('code').disabled = Boolean(current)
+  $('join').disabled = Boolean(current) || !/^\d{4} \d{4}$/.test($('code').value)
   $('create').disabled = Boolean(current)
   $('rename').disabled = Boolean(current)
   $('create').firstChild.textContent = current?.host ? '正在创建…' : '创建房间'
   $('join').firstChild.textContent = current && !current.host ? '加入中…' : '加入'
 }
 
-$('code').oninput = () => {
-  const code = $('code').value.normalize('NFKC').replace(/\D/g, '').slice(0, 8)
-  $('code').value = code.replace(/^(\d{4})(\d)/, '$1 $2')
-  formState()
+function joinError(message = '') {
+  $('joinError').textContent = message
+  $('code').setAttribute('aria-invalid', String(Boolean(message)))
 }
+
+bindRoomCode($('code'), () => {
+  joinError()
+  formState()
+}, joinError)
 $('joinForm').onsubmit = event => {
   event.preventDefault()
   if (!$('join').disabled) connect(false, $('code').value.replace(/\s/g, ''))
@@ -87,7 +94,7 @@ function waitForGuest() {
 function release(session) {
   session.peer?.close()
   session.room.pair = null
-  net.round(0)
+  net.finish()
   session.peer = session.requestId = session.folder = null
   session.active = session.awake = false
   $('history').replaceChildren()
@@ -129,6 +136,7 @@ window.addEventListener('pagehide', () => leave('', true))
 
 function connect(host, code) {
   if (current) return
+  joinError()
   toast('')
   net.reset()
   net.signal('连接中')
@@ -152,10 +160,22 @@ function receive(session, msg) {
   const { host } = session
   if (msg.type === 'error') {
     if (msg.requestId && session.requestId !== msg.requestId) return
+    if (!host && !session.code) {
+      // The service answered. This is a join refusal, not a network failure.
+      net.event('房间服务已响应，加入申请未通过')
+      leave('')
+      joinError(msg.message === '房间不存在或已有人加入'
+        ? '无法加入。请核对两组数字、双方版本，并请房主查看是否已有申请。'
+        : msg.message)
+      $('code').focus()
+      $('code').select()
+      return
+    }
     if (!session.peer) return leave(msg.message)
     return toast(msg.message)
   }
   if (msg.type === 'created') {
+    net.event('房间已创建，等待加入申请')
     showRoom(session, msg.code)
     return waitForGuest()
   }
@@ -172,9 +192,11 @@ function receive(session, msg) {
     const match = msg.requestId.slice(0, 6).toUpperCase()
     toast('')
     if (host) {
+      net.event('已收到加入申请，等待确认')
       stage('收到申请', msg.name + ' 申请加入', '识别码 ' + match + ' · 请与对方核对，仅允许信任的设备加入。', 'monitor')
       $('approval').hidden = false
     } else {
+      net.event('已找到房间，等待房主确认')
       showRoom(session, msg.code)
       stage('等待确认', '等待 ' + msg.name + ' 允许加入', '识别码 ' + match + ' · 请将这个识别码告诉房主。', 'monitor')
     }

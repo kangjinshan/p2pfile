@@ -121,7 +121,8 @@ test('prefer the exact IPv6 host socket, retain IPv4 and report only aggregate d
   assert.deepEqual(diagnostics.at(-1), {
     state: 'new', ice: 'new',
     local: { v4: 1, v6: 1, mdns: 1, srflx: 1 }, remote: { v4: 0, v6: 1, mdns: 0, srflx: 0 },
-    requests: 3, responses: 2, stunErrors: [701], path: 'IPv6', rtt: 123
+    requests: 3, responses: 2, stunErrors: [701], path: 'IPv6', rtt: 123,
+    systemIPv6: true, probes: { v6: [3, 2], v4: [0, 0], other: [0, 0] }
   })
   for (const value of [hostname, v4, v6, 'candidate:', 'v=0']) assert.ok(!JSON.stringify(diagnostics).includes(value))
 })
@@ -229,4 +230,31 @@ test('a rejected late candidate never tears down an already verified channel', a
   await direct.receive({ candidate: ice(v4).toJSON() })
   assert.deepEqual(failures, [])
   assert.ok(direct.open && !direct.closed)
+})
+
+test('retain IPv6 and IPv4 probes separately when old ICE pairs disappear', async t => {
+  const { pc, direct, diagnostics, failures } = setup(t, { ipv6: true })
+  await direct.receive({ description: { type: 'answer', sdp: 'v=0' } })
+  disk.publicIPv6 = async () => null
+  pc.onicecandidate({ candidate: ice(hostname) })
+  pc.onicecandidate({ candidate: ice(v4, 'srflx') })
+  await direct.receive({ candidate: ice(v6).toJSON() })
+  await direct.receive({ candidate: ice(v4, 'srflx').toJSON() })
+  const stats = new Map([
+    ['remote6', { address: v6 }], ['remote4', { address: v4 }], ['masked', { address: hostname }],
+    ['one', { type: 'candidate-pair', remoteCandidateId: 'remote6', requestsSent: 100 }],
+    ['two', { type: 'candidate-pair', remoteCandidateId: 'remote4', requestsSent: 110 }],
+    ['three', { type: 'candidate-pair', remoteCandidateId: 'masked', requestsSent: 2 }]
+  ])
+  pc.getStats = () => stats
+  await direct.sample()
+  stats.delete('one')
+  stats.get('two').requestsSent += 7
+  await direct.sample()
+  assert.equal(diagnostics.at(-1).requests, 219)
+  assert.equal(diagnostics.at(-1).responses, 0)
+  assert.deepEqual(diagnostics.at(-1).probes, { v6: [100, 0], v4: [117, 0], other: [2, 0] })
+  t.mock.timers.tick(16001)
+  assert.equal(failures[0].code, 'no-ipv6')
+  assert.match(failures[0].message, /系统有公网 IPv6/)
 })

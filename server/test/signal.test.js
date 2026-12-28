@@ -217,6 +217,69 @@ async function recoverablePair(t, options) {
   return { client, host, guest, code, requestId, hostToken, guestToken };
 }
 
+async function deniedJoin(peer, code, v, message) {
+  peer.send({ type: 'join', name: '另一台设备', code, v });
+  assert.deepEqual(await peer.expect('error'), { type: 'error', message });
+}
+
+test('v2 join explains each unavailable state without exposing identifiers or replacing the original pair', async t => {
+  const { client } = await fixture(t);
+  const third = await client();
+  const missing = '房间不存在或已关闭。请核对房间号的 8 位数字，并确认双方均使用 1.1 或更新版本';
+  const occupied = '房间已有人加入，请等对方退出或请房主另建房间';
+  await deniedJoin(third, '12345678', 2, missing);
+  const host = await client();
+  host.send({ type: 'create', v: 2, name: '接收设备' });
+  const { code, token: hostToken } = await host.expect('created');
+  const guest = await client();
+  guest.send({ type: 'join', code, v: 2, name: '发送设备' });
+  const { requestId, token: guestToken } = await guest.expect('waiting');
+  await host.expect('request');
+  await deniedJoin(third, code, 2, '已有申请正在等待房主确认，请等房主处理后再试');
+  host.send({ type: 'approve', requestId });
+  await host.expect('approved');
+  await guest.expect('approved');
+  await deniedJoin(third, code, 2, occupied);
+  host.send({ type: 'ready', requestId });
+  await host.expect('ready');
+  await guest.expect('ready');
+  await deniedJoin(third, code, 2, occupied);
+
+  guest.socket.terminate();
+  await host.expect('away');
+  await deniedJoin(third, code, 2, '连接中断，房间为原配对保留 5 分钟。请在原设备上等待自动重连或请房主另建房间');
+  const restoredGuest = await client();
+  restoredGuest.send({ type: 'resume', code, token: guestToken });
+  assert.equal((await restoredGuest.expect('resumed')).requestId, requestId);
+  await host.expect('back');
+  host.socket.terminate();
+  await restoredGuest.expect('away');
+  await deniedJoin(third, code, 2, '房主已掉线，请联系房主恢复连接或重新建房');
+  const restoredHost = await client();
+  restoredHost.send({ type: 'resume', code, token: hostToken });
+  assert.equal((await restoredHost.expect('resumed')).requestId, requestId);
+  await restoredGuest.expect('back');
+  restoredHost.send({ type: 'leave' });
+  await restoredGuest.expect('closed');
+  await deniedJoin(third, code, 2, missing);
+});
+
+test('legacy or mismatched join attempts never reveal pending, occupied or recovery state', async t => {
+  const legacy = '房间不存在或已有人加入';
+  const mismatch = '客户端版本不同，请双方升级到最新版本';
+  const old = await pair(t);
+  const visitor = await old.client();
+  await deniedJoin(visitor, '00000000', undefined, legacy);
+  await deniedJoin(visitor, old.code, undefined, legacy);
+  await deniedJoin(visitor, old.code, 2, mismatch);
+  const current = await recoverablePair(t);
+  const oldClient = await current.client();
+  await deniedJoin(oldClient, current.code, undefined, mismatch);
+  current.guest.socket.terminate();
+  await current.host.expect('away');
+  await deniedJoin(oldClient, current.code, undefined, mismatch);
+});
+
 test('versions must match and recovery cannot skip approval or folder confirmation', async t => {
   const { client } = await fixture(t);
   for (const v of [undefined, 2]) {

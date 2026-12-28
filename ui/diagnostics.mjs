@@ -6,7 +6,7 @@ const states = {
 const peerMessages = {
   'no-candidates': '没有收集到双方的可用网络地址',
   'no-ipv4': '双方缺少可用的 IPv4 直连路径',
-  'no-ipv6': '未找到双方可用的公网 IPv6 路径',
+  'no-ipv6': '未找到双方可用的公网 IPv6 路径，请核对两端的 IPv6 候选数量',
   'no-response': '直连探测未收到响应，请检查两端防火墙和 UDP 限制',
   'ice-failed': 'ICE 协商失败，未能建立直连',
   handshake: '未能完成加密数据通道握手',
@@ -65,6 +65,18 @@ function report(snapshot = {}) {
   candidates('netRemote', snapshot.remote, '已收到')
   $('netRequests').textContent = number(snapshot.requests)
   $('netResponses').textContent = number(snapshot.responses)
+  const details = []
+  if (snapshot.probes) {
+    const { v6, v4, other } = snapshot.probes
+    const counts = pair => pair.map(number).join(' / ')
+    details.push('请求 / 响应　 IPv6 ' + counts(v6) + '　 IPv4 ' + counts(v4) +
+      (other[0] || other[1] ? '　 未识别 ' + counts(other) : ''))
+    if (snapshot.systemIPv6 && !snapshot.local.v6 && snapshot.requests && !snapshot.path) {
+      details.push('本机网卡有公网 IPv6，尚未取得可用于直连的 IPv6 候选地址。')
+    }
+  }
+  $('netProbes').hidden = !details.length
+  $('netProbes').textContent = details.join('\n')
   $('netRtt').textContent = Number.isFinite(snapshot.rtt) ? number(snapshot.rtt) + ' ms' : '—'
   const errors = snapshot.stunErrors?.filter(n => Number.isInteger(n) && n >= 300 && n <= 799)
   const usable = !!snapshot.local?.srflx || !!snapshot.path
@@ -82,6 +94,12 @@ function round(n) {
 
 export const diagnostics = {
   event, report, round,
+  finish() {
+    if ($('netRound').hidden || $('netRound').textContent.includes('结束')) return
+    $('netRound').textContent += ' · 已结束'
+    state('netState', 'closed')
+    state('netIce', 'closed')
+  },
   signal(text) {
     $('netSignal').textContent = label(text) ? text : '未连接'
   },

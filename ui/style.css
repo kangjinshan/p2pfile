@@ -43,6 +43,7 @@ header { border-bottom: 1px solid #172f2a0b; background: #ffffff91 }
 .bar, footer, .roomHeading, .roomInfo, .numbers { justify-content: space-between }
 .bar { height: 74px }
 .brand { font-size: 22px; font-weight: 720; letter-spacing: -.7px; gap: 10px }
+#version { color: var(--muted); font-size: 13px; font-weight: 500; letter-spacing: 0 }
 #rename { color: #49635f; gap: 9px }
 #rename:hover:enabled { color: var(--green) }
 #rename:disabled .small { display: none }
@@ -70,6 +71,9 @@ main { margin-block: auto }
 #create:hover:enabled { background: #e4fff6 }
 #create:disabled { opacity: .75 }
 #code { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: .065em }
+#code[aria-invalid="true"] { border-color: #ba5d41; outline-color: #fce5de }
+#joinError { font-size: 14px; color: #a13e29; user-select: text; overflow-wrap: anywhere }
+#joinError:not(:empty) { margin-top: 12px }
 footer { font-size: 13px; color: var(--muted); padding: 19px 0 24px }
 footer span { gap: 7px }
 footer .row { gap: 22px }
@@ -151,6 +155,7 @@ dialog input { margin: 0 0 24px }
 .netChecks, .netChecks div { display: flex; justify-content: space-between; align-items: baseline; gap: 7px; flex-wrap: wrap }
 .netChecks { padding: 12px 4px 17px; border-bottom: 1px solid var(--line); margin: 0 }
 .netChecks dd { font-size: 13px }
+#netProbes { font-size: 13px; color: var(--muted); padding: 10px 4px 0; white-space: pre-wrap }
 .netHeading { margin: 17px 0 8px }
 .netHeading h4 { margin: 0; font-size: 15px }
 .netHeading small { margin-left: auto }

@@ -31,6 +31,7 @@ try {
   }))
   assert.deepEqual(info, { packaged: true, target, version: pkg.version })
   await page.locator('#device').waitFor()
+  assert.equal(await page.locator('#version').textContent(), 'v' + pkg.version)
   assert.ok(await page.locator('#create').isEnabled())
   assert.ok(await page.locator('#join').isDisabled())
   await page.locator('#code').fill('12345678')

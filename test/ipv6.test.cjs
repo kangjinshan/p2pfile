@@ -8,19 +8,15 @@ const { hasIPv6, publicIPv6 } = require('../desktop/ipv6.cjs')
 const name = '01234567-89ab-cdef-0123-456789abcdef.local'
 const ipv6 = '2401:1234::1'
 const network = (address, internal = false) => ({ family: 'IPv6', address, internal })
-const mdns = (...addresses) => ({
-  async resolveHost(host, options) {
-    assert.equal(host, name)
-    assert.deepEqual(options, { source: 'mdns' })
-    return { endpoints: addresses.map(address => ({ address })) }
-  }
-})
+const answer = (...addresses) => ({ endpoints: addresses.map(address => ({ address })) })
+const mdns = (...addresses) => ({ resolveHost: async () => answer(...addresses) })
 
 test('only return an unambiguous, current, public IPv6 address from the candidate itself', async t => {
   const eth = [network('2401:1234:0:0:0:0:0:1'), network('2401:1234::2')]
   t.mock.method(os, 'networkInterfaces', () => ({ eth }))
   assert.equal(hasIPv6(), true)
   assert.equal(await publicIPv6(name, mdns(ipv6)), ipv6)
+  assert.equal(await publicIPv6(name, mdns(ipv6, eth[0].address)), ipv6)
   assert.equal(await publicIPv6(name, mdns('2401:1234::3')), null)
   assert.equal(await publicIPv6(name, mdns(ipv6, '2401:1234::2')), null)
   assert.equal(await publicIPv6(name, mdns(ipv6, '192.168.1.2')), null)
@@ -29,6 +25,43 @@ test('only return an unambiguous, current, public IPv6 address from the candidat
   assert.equal(await publicIPv6(name, { resolveHost: async () => { throw new Error() } }), null)
   const removing = { resolveHost: async () => { eth.shift(); return { endpoints: [{ address: ipv6 }] } } }
   assert.equal(await publicIPv6(name, removing), null)
+})
+
+test('retry failed, empty or stalled mDNS queries with an uncached AAAA request', async t => {
+  t.mock.method(os, 'networkInterfaces', () => ({ eth: [network(ipv6)] }))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const first of [() => { throw new Error() }, () => answer(), () => new Promise(() => {})]) {
+    const resolveHost = t.mock.fn(async () => answer(ipv6))
+    resolveHost.mock.mockImplementationOnce(first)
+    const pending = publicIPv6(name, { resolveHost })
+    t.mock.timers.tick(200)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(resolveHost.mock.callCount(), 1)
+    t.mock.timers.tick(100)
+    assert.equal(await pending, ipv6)
+    assert.deepEqual(resolveHost.mock.calls.map(call => call.arguments), [
+      [name, { source: 'mdns' }],
+      [name, { source: 'mdns', queryType: 'AAAA', cacheUsage: 'disallowed' }]
+    ])
+  }
+})
+
+test('bound both lookups and do not retry a conflicting or foreign answer', async t => {
+  t.mock.method(os, 'networkInterfaces', () => ({ eth: [network(ipv6)] }))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const resolveHost = t.mock.fn(() => new Promise(() => {}))
+  const pending = publicIPv6(name, { resolveHost })
+  for (const ms of [200, 100, 1500]) {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(await pending, null)
+  assert.equal(resolveHost.mock.callCount(), 2)
+  for (const response of [answer(ipv6, '192.168.1.2'), answer('2401:1234::3')]) {
+    const lookup = t.mock.fn(async () => response)
+    assert.equal(await publicIPv6(name, { resolveHost: lookup }), null)
+    assert.equal(lookup.mock.callCount(), 1)
+  }
 })
 
 test('ignore non-global or internal addresses, and never perform arbitrary host lookups', async t => {

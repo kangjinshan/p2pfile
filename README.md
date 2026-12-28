@@ -2,7 +2,7 @@
 
 Windows x64 和 macOS 桌面直传。[下载最新版本](https://github.com/kangjinshan/p2pfile/releases/latest)，选择 `win32-x64`（Windows 64 位）或 `darwin-arm64`（Apple 芯片 Mac）。解压对应的 ZIP，Mac 打开 P2PFile.app，Windows 保留整个目录并运行 P2PFile.exe。
 
-1. 双方都使用 1.1 版。接收方点击「创建房间」，把 8 位房间号私下发给对方。
+1. 1.1.1 与 1.1.0 可以互通。接收方点击「创建房间」，把 8 位房间号私下发给对方。1.1.1 起左上角显示运行版本，粘贴新房间号会替换旧号码。
 2. 发送方输入房间号并加入。双方核对识别码，房主允许加入，选择文件夹并确认接收。
 3. 发送方选择一个或多个文件后自动开始。接收端对同名文件自动编号，整份 SHA-256 校验通过后才显示为完成。
 4. 传输中可以暂停和继续。网络中断时请两端保持应用打开，5 分钟内恢复直连会自动校验断点并继续原队列，手动暂停的任务保留暂停状态。主动退出或配对过期后，请重新进房，接收方选原目录，发送方重选原文件。保留接收目录下的 `.p2pfile-parts`。
@@ -26,4 +26,4 @@ npm start
 - 如需手动联调，运行 `npm run signal`，另开终端设置 `P2PFILE_SIGNAL=ws://127.0.0.1:8787/ws` 后启动开发版。本地模式不调用外部 STUN。
 - 在 Mac 上运行 `npm run package` 生成三个平台的 ZIP。仅构建 Windows 版用 `npm run package -- win32-x64`。输出在 `dist/`，Mac 使用本机临时签名，Windows 未签名。
 
-Azure 的新版信令服务为 `p2pfile-v2.service`，工作目录 `/opt/p2pfile-v2`。Nginx 代理 `/p2pfile/v2/ws` 和 [健康检查](https://jinshanweb.com/p2pfile/v2/health)。1.0 版的房间服务独立运行。房间保存在进程内存中，重启对应服务会清空其房间。
+Azure 信令服务为 `p2pfile-v2.service`，工作目录 `/opt/p2pfile-v2`。Nginx 将 `/p2pfile/v2/ws` 和旧入口 `/p2pfile/ws` 代理到同一个进程，便于识别不兼容的 1.0 客户端。房间保存在进程内存中，重启会清空房间。[健康检查](https://jinshanweb.com/p2pfile/v2/health)

@@ -60,6 +60,22 @@ function reject(room, expired = false) {
   if (expired) send(host, { type: 'left', requestId });
 }
 
+function joinError(room, version) {
+  const legacy = '房间不存在或已有人加入';
+  if (!room) return version === 2
+    ? '房间不存在或已关闭。请核对房间号的 8 位数字，并确认双方均使用 1.1 或更新版本'
+    : legacy;
+  if (version !== room.v) return '客户端版本不同，请双方升级到最新版本';
+  if (!online(room.host)) return version === 2 ? '房主已掉线，请联系房主恢复连接或重新建房' : legacy;
+  if (!room.guest) return;
+  if (version !== 2) return legacy;
+  if (room.stage === 'pending') return '已有申请正在等待房主确认，请等房主处理后再试';
+  if (room.stage === 'ready' && !online(room.guest)) {
+    return '连接中断，房间为原配对保留 5 分钟。请在原设备上等待自动重连或请房主另建房间';
+  }
+  return '房间已有人加入，请等对方退出或请房主另建房间';
+}
+
 function connectGuest(room, guest, approvalMs) {
   const requestId = randomUUID();
   room.guest = guest;
@@ -216,8 +232,8 @@ export function createSignalServer({ approvalMs = 90_000, recoveryMs = 300_000, 
       return send(peer, { type: 'created', code, ...bind(peer, room) });
     }
     const room = rooms.get(msg.code);
-    if (!room || room.guest || !online(room.host)) return fail(peer, '房间不存在或已有人加入');
-    if (msg.v !== room.v) return fail(peer, '客户端版本不同，请双方升级到最新版本');
+    const error = joinError(room, msg.v);
+    if (error) return fail(peer, error);
     connectGuest(room, peer, approvalMs);
   }
 

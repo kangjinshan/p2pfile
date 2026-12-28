@@ -28,14 +28,38 @@ function hasIPv6() {
   try { return ownAddresses().length > 0 } catch { return false }
 }
 
+async function lookup(hostname, session, options, timeout) {
+  let timer
+  try {
+    const result = await Promise.race([
+      session.resolveHost(hostname, options),
+      new Promise(resolve => { timer = setTimeout(resolve, timeout) })
+    ])
+    return result?.endpoints
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function publicIPv6(hostname, session) {
   if (typeof hostname !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.local$/i.test(hostname)) return null
   try {
-    // Never guess which interface an ICE socket is bound to, even if this
-    // machine has only one public address. The candidate must identify it.
-    const { endpoints } = await session.resolveHost(hostname, { source: 'mdns' })
-    if (endpoints.length !== 1) return null
-    const address = globalAddress(endpoints[0].address)
+    // A new ICE name may not yet be published. Start a fresh AAAA query
+    // within the IPv6 head start, even if Chromium's default query stalls.
+    let endpoints = await lookup(hostname, session, { source: 'mdns' }, 180)
+    if (!endpoints?.length) {
+      await new Promise(resolve => setTimeout(resolve, 60))
+      endpoints = await lookup(hostname, session, {
+        source: 'mdns', queryType: 'AAAA', cacheUsage: 'disallowed'
+      }, 1200)
+    }
+    if (!endpoints?.length) return null
+    // Keep invalid results in the set so a mixed response is never accepted.
+    const addresses = new Set(endpoints.map(endpoint => globalAddress(endpoint.address)))
+    if (addresses.size !== 1) return null
+    const [address] = addresses
     return address && ownAddresses().includes(address) ? address : null
   } catch {
     return null

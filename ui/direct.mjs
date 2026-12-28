@@ -38,6 +38,7 @@ export class Direct {
     this.remote = counts()
     this.stunErrors = new Set()
     this.requests = this.responses = 0
+    this.checks = new Map()
     this.path = ''
     this.rtt = null
     const iceServers = stun.filter(({ urls }) => [urls].flat().every(url => /^stun:/i.test(url)))
@@ -63,7 +64,8 @@ export class Direct {
     this.report?.({
       state: this.pc.connectionState, ice: this.pc.iceConnectionState,
       local: { ...this.local }, remote: { ...this.remote }, stunErrors: [...this.stunErrors],
-      requests: this.requests, responses: this.responses, path: this.path, rtt: this.rtt
+      requests: this.requests, responses: this.responses, probes: this.probes,
+      systemIPv6: this.ipv6, path: this.path, rtt: this.rtt
     })
   }
 
@@ -180,17 +182,25 @@ export class Direct {
     try { stats = await this.pc.getStats() } catch { return }
     if (this.closed) return
     let pair
-    let requests = 0
-    let responses = 0
-    for (const item of stats.values()) {
+    for (const [key, item] of stats) {
       if (item.type === 'candidate-pair') {
-        requests += item.requestsSent || 0
-        responses += item.responsesReceived || 0
+        // Failed pairs can disappear between samples. Keep their final
+        // counters for this round without retaining the addresses.
+        const address = stats.get(item.remoteCandidateId)?.address
+        const family = ipv4(address) ? 'v4' : address?.includes(':') ? 'v6' : this.checks.get(key)?.family
+        this.checks.set(key, { family, sent: item.requestsSent || 0, received: item.responsesReceived || 0 })
       }
       if (item.type === 'transport' && item.selectedCandidatePairId) pair = stats.get(item.selectedCandidatePairId)
     }
-    this.requests = Math.max(requests, this.requests)
-    this.responses = Math.max(responses, this.responses)
+    this.requests = this.responses = 0
+    this.probes = { v6: [0, 0], v4: [0, 0], other: [0, 0] }
+    for (const { family, sent, received } of this.checks.values()) {
+      this.requests += sent
+      this.responses += received
+      const totals = this.probes[family || 'other']
+      totals[0] += sent
+      totals[1] += received
+    }
     const local = stats.get(pair?.localCandidateId)
     const remote = stats.get(pair?.remoteCandidateId)
     if (local && remote) {
@@ -248,6 +258,9 @@ export class Direct {
     if (!remote.v4 && !remote.v6 && !remote.mdns) {
       return this.fail(this.rejectedCandidate ? '对方的候选地址不可用，请检查两端网络或版本' :
         '未收到对方的网络地址，请检查对方的网络连接', 'no-candidates')
+    }
+    if (this.ipv6 && !local.v6 && remote.v6 && !this.responses) {
+      return this.fail('系统有公网 IPv6，但本机未能提供 IPv6 候选，请检查应用的本地网络权限或切换网络', 'no-ipv6')
     }
     if (!local.srflx && this.stunErrors.size && !(local.v6 && remote.v6)) {
       return this.fail('本机 STUN 未获取到公网映射，请检查 UDP 网络和防火墙', 'stun')

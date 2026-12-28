@@ -197,8 +197,36 @@ async function run() {
     return /^\d{8}$/.test(value) && value
   }).then(handle => handle.jsonValue())
 
+  // A 1.1.0 guest is also supported in mixed-version release checks.
+  const newGuest = !guestExe || await guest.locator('#version').count() > 0
+  const input = guest.locator('#code')
+  async function paste(text) {
+    await input.evaluate((field, text) => {
+      const data = new DataTransfer()
+      data.setData('text/plain', text)
+      field.setSelectionRange(field.value.length, field.value.length)
+      field.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, cancelable: true, bubbles: true }))
+    }, text)
+  }
+  if (newGuest) {
+    await input.fill('00000000') // never issued by the service
+    await guest.locator('#join').click()
+    await guest.locator('#joinError').waitFor()
+    assert.match(await guest.locator('#joinError').textContent(), /核对/)
+    assert.ok(await input.evaluate(el => el.selectionStart === 0 && el.selectionEnd === el.value.length))
+    await paste('12345678，87654321')
+    assert.equal(await input.inputValue(), '')
+    assert.ok(await guest.locator('#join').isDisabled())
+    console.log('无效房号提示与多号码粘贴拦截通过')
+  }
   async function request() {
-    await guest.locator('#code').fill(code)
+    if (newGuest) {
+      await input.fill('00000000')
+      const grouped = code.slice(0, 4) + ' ' + code.slice(4)
+      await paste('P2PFile 房间号 ' + grouped)
+      assert.equal(await input.inputValue(), grouped)
+      assert.equal(await guest.locator('#joinError').textContent(), '')
+    } else await input.fill(code)
     await guest.locator('#join').click()
     await host.locator('#approve').waitFor()
     assert.ok(!await pick.isVisible() || !await pick.isEnabled(), '未经批准不能选文件')
