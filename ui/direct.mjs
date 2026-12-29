@@ -6,18 +6,21 @@ const disconnected = '设备直连已中断，未完成的文件可续传'
 // Chromium wraps IPv6 in brackets on RTCIceCandidate, but not in getStats().
 const publicV6 = address => /^\[?[23][a-f0-9]{3}:/i.test(address)
 const ipv4 = address => /^\d+\.\d+\.\d+\.\d+$/.test(address)
-const counts = () => ({ v6: 0, v4: 0, mdns: 0, srflx: 0 })
+const lanV4 = address => ipv4(address) && /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(address)
+const counts = () => ({ v6: 0, v4: 0, lan: 0, mdns: 0, srflx: 0 })
 
 function count(total, { type, address }) {
   if (publicV6(address)) total.v6++
   else if (ipv4(address)) total.v4++
   else if (address?.endsWith('.local')) total.mdns++
+  if (type === 'host' && lanV4(address)) total.lan++
   if (type === 'srflx') total.srflx++
 }
 
 function pathName(local, remote) {
   const addresses = [remote.address, local.address]
   if (addresses.some(address => ['::1', '[::1]', '127.0.0.1'].includes(address))) return '本机'
+  if (lanV4(remote.address) && remote.candidateType !== 'srflx') return '局域网 IPv4'
   if (addresses.some(publicV6)) return 'IPv6'
   if (addresses.some(ipv4)) return 'IPv4'
   if (local.candidateType === 'host' && remote.candidateType === 'host') return '局域网'
@@ -69,8 +72,8 @@ export class Direct {
     })
   }
 
-  // Trickle numeric public IPv6 immediately. Keep LAN and IPv4 working even
-  // when mDNS resolution hangs or the other device has no IPv6.
+  // Try LAN and global IPv6 immediately. Do not block the original
+  // candidates on mDNS, which may only work on the originating machine.
   gather(ice) {
     const candidate = ice.toJSON()
     if (relay.test(candidate.candidate)) return
@@ -83,16 +86,19 @@ export class Direct {
         for (const value of fallback) this.signal({ candidate: value })
       }, 350)
     }
-    if (this.fallback && !publicV6(ice.address)) this.fallback.push(candidate)
+    const preferred = publicV6(ice.address) || (ice.type === 'host' && lanV4(ice.address))
+    if (this.fallback && !preferred) this.fallback.push(candidate)
     else this.signal({ candidate })
     if (ice.type !== 'host' || ice.protocol !== 'udp' || !ice.address?.endsWith('.local') ||
-        !ice.port || !this.ipv6) return
+        !ice.port) return
     const fields = candidate.candidate.split(/ +/)
     if (fields[4] !== ice.address || Number(fields[5]) !== ice.port) return
-    disk.publicIPv6(ice.address).then(address => {
-      if (this.closed || !publicV6(address)) return
+    disk.hostAddress(ice.address).then(address => {
+      if (this.closed || !(lanV4(address) || publicV6(address))) return
+      // Only replace this host socket's name. Other interfaces may have
+      // different ports, even on the same machine.
       fields[4] = address
-      this.local.v6++
+      count(this.local, { type: 'host', address })
       this.snapshot()
       this.signal({ candidate: { ...candidate, candidate: fields.join(' ') } })
     }).catch(() => {})
@@ -186,14 +192,15 @@ export class Direct {
       if (item.type === 'candidate-pair') {
         // Failed pairs can disappear between samples. Keep their final
         // counters for this round without retaining the addresses.
-        const address = stats.get(item.remoteCandidateId)?.address
-        const family = ipv4(address) ? 'v4' : address?.includes(':') ? 'v6' : this.checks.get(key)?.family
+        const { address, candidateType } = stats.get(item.remoteCandidateId) || {}
+        const family = lanV4(address) && candidateType !== 'srflx' ? 'lan' : ipv4(address) ? 'v4' :
+          address?.includes(':') ? 'v6' : this.checks.get(key)?.family
         this.checks.set(key, { family, sent: item.requestsSent || 0, received: item.responsesReceived || 0 })
       }
       if (item.type === 'transport' && item.selectedCandidatePairId) pair = stats.get(item.selectedCandidatePairId)
     }
     this.requests = this.responses = 0
-    this.probes = { v6: [0, 0], v4: [0, 0], other: [0, 0] }
+    this.probes = { v6: [0, 0], v4: [0, 0], lan: [0, 0], other: [0, 0] }
     for (const { family, sent, received } of this.checks.values()) {
       this.requests += sent
       this.responses += received
@@ -258,6 +265,9 @@ export class Direct {
     if (!remote.v4 && !remote.v6 && !remote.mdns) {
       return this.fail(this.rejectedCandidate ? '对方的候选地址不可用，请检查两端网络或版本' :
         '未收到对方的网络地址，请检查对方的网络连接', 'no-candidates')
+    }
+    if (this.requests && this.probes?.lan[0] === this.requests && !this.responses) {
+      return this.fail('内网 IPv4 探测无响应。若在同一局域网，请检查 Mac 本地网络权限、Windows 防火墙和路由器设备隔离', 'no-response')
     }
     if (this.ipv6 && !local.v6 && remote.v6 && !this.responses) {
       return this.fail('系统有公网 IPv6，但本机未能提供 IPv6 候选，请检查应用的本地网络权限或切换网络', 'no-ipv6')

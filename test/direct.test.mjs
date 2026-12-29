@@ -80,7 +80,7 @@ function setup(t, options = {}) {
       this.protocol = fields[2]
     }
   }
-  globalThis.disk = { publicIPv6: async () => v6, localRoute: async () => null }
+  globalThis.disk = { hostAddress: async () => v6, localRoute: async () => null }
   const signals = [], events = [], failures = [], diagnostics = []
   const direct = new Direct({
     host: true, stun: [], connected: channel => {
@@ -120,21 +120,65 @@ test('prefer the exact IPv6 host socket, retain IPv4 and report only aggregate d
   await direct.sample()
   assert.deepEqual(diagnostics.at(-1), {
     state: 'new', ice: 'new',
-    local: { v4: 1, v6: 1, mdns: 1, srflx: 1 }, remote: { v4: 0, v6: 1, mdns: 0, srflx: 0 },
+    local: { v4: 1, v6: 1, lan: 0, mdns: 1, srflx: 1 }, remote: { v4: 0, v6: 1, lan: 0, mdns: 0, srflx: 0 },
     requests: 3, responses: 2, stunErrors: [701], path: 'IPv6', rtt: 123,
-    systemIPv6: true, probes: { v6: [3, 2], v4: [0, 0], other: [0, 0] }
+    systemIPv6: true, probes: { lan: [0, 0], v6: [3, 2], v4: [0, 0], other: [0, 0] }
   })
   for (const value of [hostname, v4, v6, 'candidate:', 'v=0']) assert.ok(!JSON.stringify(diagnostics).includes(value))
+})
+
+for (const ipv6 of [false, true]) {
+  test('LAN host keeps the exact UDP socket, with IPv6 ' + (ipv6 ? 'enabled' : 'disabled'), async t => {
+    const { pc, direct, signals, diagnostics } = setup(t, { ipv6 })
+    const address = '192.168.0.101'
+    disk.hostAddress = async name => name === hostname ? address : null
+    const original = ice(hostname, 'host', 45678)
+    pc.onicecandidate({ candidate: original })
+    await Promise.resolve()
+    const numeric = { candidate: ice(address, 'host', 45678).toJSON() }
+    assert.ok(signals.some(item => item.candidate.candidate === numeric.candidate.candidate))
+    t.mock.timers.tick(350)
+    const mdns = { candidate: original.toJSON() }
+    assert.deepEqual(signals, ipv6 ? [numeric, mdns] : [mdns, numeric])
+    await direct.receive({ description: { type: 'answer', sdp: 'v=0' } })
+    await direct.receive(numeric)
+    const stats = pair('host', 'host')
+    stats.get('b').address = address
+    pc.getStats = () => stats
+    await direct.sample()
+    const snapshot = diagnostics.at(-1)
+    assert.equal(snapshot.path, '局域网 IPv4')
+    assert.deepEqual(snapshot.local, { v4: 1, v6: 0, lan: 1, mdns: 1, srflx: 0 })
+    assert.equal(snapshot.remote.lan, 1)
+    assert.ok(!JSON.stringify(diagnostics).includes(address))
+  })
+}
+
+test('distinguish unanswered LAN checks from a simultaneous STUN failure', async t => {
+  const { pc, direct, failures, diagnostics } = setup(t)
+  await direct.receive({ description: { type: 'answer', sdp: 'v=0' } })
+  pc.onicecandidate({ candidate: ice('10.0.0.1') })
+  pc.onicecandidateerror({ errorCode: 701 })
+  await direct.receive({ candidate: ice('10.0.0.2').toJSON() })
+  pc.getStats = () => new Map([
+    ['remote', { address: '10.0.0.2' }],
+    ['lan', { type: 'candidate-pair', remoteCandidateId: 'remote', requestsSent: 5 }]
+  ])
+  await direct.sample()
+  assert.deepEqual(diagnostics.at(-1).probes.lan, [5, 0])
+  t.mock.timers.tick(16001)
+  assert.equal(failures[0].code, 'no-response')
+  assert.match(failures[0].message, /内网 IPv4/)
 })
 
 test('mDNS lookup cannot block fallback, mix ports, or signal after closing a round', async t => {
   const { pc, direct, signals } = setup(t, { ipv6: true })
   const pending = Promise.withResolvers()
-  disk.publicIPv6 = t.mock.fn(() => pending.promise)
+  disk.hostAddress = t.mock.fn(() => pending.promise)
   pc.onicecandidate({ candidate: { ...ice(hostname), port: 10001 } })
   pc.onicecandidate({ candidate: ice(hostname, 'host', 10002) })
   pc.onicecandidate({ candidate: ice(v4, 'srflx') })
-  assert.equal(disk.publicIPv6.mock.callCount(), 1)
+  assert.equal(disk.hostAddress.mock.callCount(), 1)
   t.mock.timers.tick(350)
   assert.equal(signals.length, 3)
   direct.close()
@@ -232,16 +276,18 @@ test('a rejected late candidate never tears down an already verified channel', a
   assert.ok(direct.open && !direct.closed)
 })
 
-test('retain IPv6 and IPv4 probes separately when old ICE pairs disappear', async t => {
+test('retain IPv6, LAN and other IPv4 probes without masking a missing IPv6 candidate', async t => {
   const { pc, direct, diagnostics, failures } = setup(t, { ipv6: true })
   await direct.receive({ description: { type: 'answer', sdp: 'v=0' } })
-  disk.publicIPv6 = async () => null
+  disk.hostAddress = async () => null
   pc.onicecandidate({ candidate: ice(hostname) })
   pc.onicecandidate({ candidate: ice(v4, 'srflx') })
   await direct.receive({ candidate: ice(v6).toJSON() })
   await direct.receive({ candidate: ice(v4, 'srflx').toJSON() })
   const stats = new Map([
     ['remote6', { address: v6 }], ['remote4', { address: v4 }], ['masked', { address: hostname }],
+    ['private', { address: '172.17.1.1', candidateType: 'host' }],
+    ['lan', { type: 'candidate-pair', remoteCandidateId: 'private', requestsSent: 4 }],
     ['one', { type: 'candidate-pair', remoteCandidateId: 'remote6', requestsSent: 100 }],
     ['two', { type: 'candidate-pair', remoteCandidateId: 'remote4', requestsSent: 110 }],
     ['three', { type: 'candidate-pair', remoteCandidateId: 'masked', requestsSent: 2 }]
@@ -251,9 +297,9 @@ test('retain IPv6 and IPv4 probes separately when old ICE pairs disappear', asyn
   stats.delete('one')
   stats.get('two').requestsSent += 7
   await direct.sample()
-  assert.equal(diagnostics.at(-1).requests, 219)
+  assert.equal(diagnostics.at(-1).requests, 223)
   assert.equal(diagnostics.at(-1).responses, 0)
-  assert.deepEqual(diagnostics.at(-1).probes, { v6: [100, 0], v4: [117, 0], other: [2, 0] })
+  assert.deepEqual(diagnostics.at(-1).probes, { lan: [4, 0], v6: [100, 0], v4: [117, 0], other: [2, 0] })
   t.mock.timers.tick(16001)
   assert.equal(failures[0].code, 'no-ipv6')
   assert.match(failures[0].message, /系统有公网 IPv6/)

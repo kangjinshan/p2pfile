@@ -18,6 +18,7 @@ const empty = join(temp, '空文件.dat')
 const large = join(temp, 'sample.bin')
 const size = 128 * 1024 * 1024 + 271
 const live = process.env.P2PFILE_LIVE === '1'
+const lanOnly = process.env.P2PFILE_LAN_ONLY === '1'
 const dropIce = process.env.P2PFILE_DROP_ICE === '1'
 const dropReady = process.env.P2PFILE_DROP_READY === '1'
 const hostExe = process.env.P2PFILE_EXE
@@ -60,6 +61,21 @@ async function launch(role) {
   page.setDefaultTimeout(35_000)
   page.on('pageerror', error => errors.push(role + ': ' + error.message))
   await page.locator('#device').waitFor()
+  if (lanOnly) await page.evaluate(() => {
+    // Simulate two IPv4-only machines with no multicast between them and
+    // no NAT hairpin. The original host sockets and UDP ports stay intact.
+    const send = WebSocket.prototype.send
+    WebSocket.prototype.send = function (data) {
+      const msg = JSON.parse(data)
+      if (!msg.candidate) return send.call(this, data)
+      const ice = new RTCIceCandidate(msg.candidate)
+      if (ice.type !== 'host' || ice.protocol !== 'udp') return
+      if (ice.address.endsWith('.local')) {
+        msg.candidate.candidate = msg.candidate.candidate.replace(ice.address, crypto.randomUUID() + '.local')
+      } else if (!/^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ice.address)) return
+      send.call(this, JSON.stringify(msg))
+    }
+  })
   if (dropIce) await page.evaluate(() => {
     // Suppress trickled candidates until the first ICE timeout. The real
     // connection, timers, diagnosis, retry and subsequent rounds run normally.
@@ -239,6 +255,9 @@ async function run() {
     await host.locator('#confirmFolder').click()
     await pick.waitFor()
     console.log('直连路径', await host.locator('#netPath').textContent(), await guest.locator('#netPath').textContent())
+    if (lanOnly) {
+      for (const page of [host, guest]) assert.equal(await page.locator('#netPath').textContent(), '局域网 IPv4')
+    }
     const paths = await Promise.all([host, guest].map(page => page.locator('#status').getAttribute('title')))
     for (const route of paths) assert.match(route, /^WebRTC · (host|srflx|prflx) ↔ (host|srflx|prflx)$/)
     console.log('两端 ICE 路径', paths)

@@ -162,11 +162,11 @@
     </dl>
     <table aria-label="两台设备的候选地址数量">
       <thead>
-        <tr><th scope="col">候选地址</th><th scope="col">公网 IPv6</th><th scope="col">IPv4</th><th scope="col">本地 mDNS</th><th scope="col">STUN 映射</th></tr>
+        <tr><th scope="col">候选地址</th><th scope="col">内网 IPv4</th><th scope="col">公网 IPv6</th><th scope="col">IPv4 总计</th><th scope="col">mDNS</th><th scope="col">STUN 映射</th></tr>
       </thead>
       <tbody>
-        <tr id="netLocal"><th scope="row">本机<small></small></th><td></td><td></td><td></td><td></td></tr>
-        <tr id="netRemote"><th scope="row">对方<small></small></th><td></td><td></td><td></td><td></td></tr>
+        <tr id="netLocal"><th scope="row">本机<small></small></th><td></td><td></td><td></td><td></td><td></td></tr>
+        <tr id="netRemote"><th scope="row">对方<small></small></th><td></td><td></td><td></td><td></td><td></td></tr>
       </tbody>
     </table>
     <dl class="netChecks">
@@ -186,13 +186,13 @@
   <dialog id="helpDialog">
     <div class="row"><h3>如何直传文件</h3><button id="dismiss" class="text" aria-label="关闭"><svg><use href="#close"/></svg></button></div>
     <h4>接收方先创建房间</h4>
-    <p>请两端都使用 1.1 版，1.1.0 与 1.1.1 可以互通。点击复制按钮私下分享 8 位房间号，核对两端的识别码，允许信任的设备加入并确认保存位置。</p>
+    <p>请两端都使用最新的 1.1 版。点击复制按钮私下分享 8 位房间号，核对两端的识别码，允许信任的设备加入并确认保存位置。</p>
     <h4>发送方加入后选择文件</h4>
     <p>可以一次多选，选择后自动发送。接收方无需逐个确认，同名文件会自动编号。传输期间请保持电脑唤醒。</p>
     <h4>断开后怎样续传？</h4>
     <p>请两端都留在房间内。5 分钟内网络恢复并重新直连后，会自动校验并续传。主动退出或房间过期后，请重新配对，接收方选原文件夹，发送方重选原文件。未完成的数据保留在接收目录的 .p2pfile-parts 中。</p>
     <h4>为什么会连接失败？</h4>
-    <p>加入房间后，两台设备还需建立直连，优先尝试公网 IPv6。若无法直连，请查看“网络诊断”，检查防火墙或切换到同一局域网。服务器只协助建房和连接，不中转文件。</p>
+    <p>确认保存位置后，双方通过房间服务交换连接地址（包括内网 IPv4 和公网 IPv6）。若同一局域网内无法直连，请查看“网络诊断”，检查 Mac 的本地网络权限、Windows 防火墙和路由器的设备隔离设置。服务器不中转文件。</p>
   </dialog>
 </body>
 </html>

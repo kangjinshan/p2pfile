@@ -238,7 +238,7 @@ function receive(session, msg) {
           const restoring = hint || round > 1
           const title = session.active ? '直连恢复后将自动续传' : '正在建立加密直连'
           stage(restoring ? '正在重连' : '正在连接', title,
-            hint || '第 ' + round + ' 轮连接，优先尝试公网 IPv6。', restoring ? 'resume' : 'link')
+            hint || '第 ' + round + ' 轮连接，优先尝试局域网和公网 IPv6。', restoring ? 'resume' : 'link')
           $('chooseFiles').hidden = true
         },
         connected: types => {

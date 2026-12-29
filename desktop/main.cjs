@@ -4,7 +4,7 @@ const { app, BrowserWindow, Menu, ipcMain, dialog, shell, session, clipboard, po
 const path = require('node:path')
 const { networkInterfaces } = require('node:os')
 const { Files } = require('./files.cjs')
-const { hasIPv6, publicIPv6 } = require('./ipv6.cjs')
+const { hasIPv6, hostAddress } = require('./ice-address.cjs')
 
 const files = new Files()
 let window
@@ -28,7 +28,7 @@ const api = {
     ipv6: hasIPv6(),
     stun: local ? [] : [{ urls: 'stun:jinshanweb.com:3478' }]
   }),
-  publicIPv6: hostname => publicIPv6(hostname, session.defaultSession),
+  hostAddress: hostname => hostAddress(hostname, session.defaultSession),
   // Two clients on one computer can fail to reach each other via the
   // physical adapter. Only use loopback for a local ICE host address.
   localRoute: async hostname => {

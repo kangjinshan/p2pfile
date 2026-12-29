@@ -1,7 +1,12 @@
 'use strict'
 
 const os = require('node:os')
-const { BlockList, SocketAddress, isIPv6 } = require('node:net')
+const { BlockList, SocketAddress, isIPv4, isIPv6 } = require('node:net')
+
+const lan = new BlockList()
+lan.addSubnet('10.0.0.0', 8)
+lan.addSubnet('172.16.0.0', 12)
+lan.addSubnet('192.168.0.0', 16)
 
 const globalUnicast = new BlockList()
 globalUnicast.addSubnet('2000::', 3, 'ipv6')
@@ -11,7 +16,8 @@ for (const [base, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], 
   special.addSubnet(base, bits, 'ipv6')
 }
 
-function globalAddress(address) {
+function usableAddress(address) {
+  if (isIPv4(address)) return lan.check(address) ? address : null
   if (typeof address !== 'string' || address.includes('%') || !isIPv6(address) ||
       !globalUnicast.check(address, 'ipv6') || special.check(address, 'ipv6')) return null
   return new SocketAddress({ address, family: 'ipv6' }).address
@@ -19,13 +25,13 @@ function globalAddress(address) {
 
 function ownAddresses() {
   return Object.values(os.networkInterfaces()).flat()
-    .filter(entry => !entry.internal && entry.family === 'IPv6')
-    .map(entry => globalAddress(entry.address)).filter(Boolean)
+    .filter(entry => !entry.internal)
+    .map(entry => usableAddress(entry.address)).filter(Boolean)
 }
 
 function hasIPv6() {
   // Adapter enumeration can fail transiently while switching networks.
-  try { return ownAddresses().length > 0 } catch { return false }
+  try { return ownAddresses().some(isIPv6) } catch { return false }
 }
 
 async function lookup(hostname, session, options, timeout) {
@@ -43,21 +49,23 @@ async function lookup(hostname, session, options, timeout) {
   }
 }
 
-async function publicIPv6(hostname, session) {
+async function hostAddress(hostname, session) {
   if (typeof hostname !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.local$/i.test(hostname)) return null
   try {
-    // A new ICE name may not yet be published. Start a fresh AAAA query
-    // within the IPv6 head start, even if Chromium's default query stalls.
+    // A new ICE name may not yet be published. Retry active address
+    // families without the cache if the initial query stalls.
     let endpoints = await lookup(hostname, session, { source: 'mdns' }, 180)
     if (!endpoints?.length) {
       await new Promise(resolve => setTimeout(resolve, 60))
-      endpoints = await lookup(hostname, session, {
-        source: 'mdns', queryType: 'AAAA', cacheUsage: 'disallowed'
-      }, 1200)
+      const types = new Set(ownAddresses().map(address => isIPv4(address) ? 'A' : 'AAAA'))
+      const results = await Promise.all([...types].map(queryType => lookup(hostname, session, {
+        source: 'mdns', queryType, cacheUsage: 'disallowed'
+      }, 1200)))
+      endpoints = results.filter(Boolean).flat()
     }
     if (!endpoints?.length) return null
     // Keep invalid results in the set so a mixed response is never accepted.
-    const addresses = new Set(endpoints.map(endpoint => globalAddress(endpoint.address)))
+    const addresses = new Set(endpoints.map(endpoint => usableAddress(endpoint.address)))
     if (addresses.size !== 1) return null
     const [address] = addresses
     return address && ownAddresses().includes(address) ? address : null
@@ -66,4 +74,4 @@ async function publicIPv6(hostname, session) {
   }
 }
 
-module.exports = { hasIPv6, publicIPv6 }
+module.exports = { hasIPv6, hostAddress }

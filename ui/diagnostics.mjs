@@ -20,7 +20,7 @@ const peerMessages = {
   protocol: '协议校验未通过，请检查两端版本'
 }
 
-const paths = new Set(['IPv4', 'IPv6', '本机', '局域网', '直连'])
+const paths = new Set(['IPv4', 'IPv6', '本机', '局域网', '局域网 IPv4', '直连'])
 const clock = new Intl.DateTimeFormat('zh-CN', { hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const number = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : '—'
 
@@ -51,7 +51,7 @@ function state(id, value) {
 
 function candidates(id, counts, ready) {
   const row = $(id)
-  const fields = ['v6', 'v4', 'mdns', 'srflx']
+  const fields = ['lan', 'v6', 'v4', 'mdns', 'srflx']
   fields.forEach((key, i) => { row.cells[i + 1].textContent = number(counts?.[key]) })
   const found = fields.some(key => counts?.[key] > 0)
   row.querySelector('small').textContent = !counts ? '' : found ? ready : '等待中'
@@ -67,9 +67,9 @@ function report(snapshot = {}) {
   $('netResponses').textContent = number(snapshot.responses)
   const details = []
   if (snapshot.probes) {
-    const { v6, v4, other } = snapshot.probes
+    const { lan, v6, v4, other } = snapshot.probes
     const counts = pair => pair.map(number).join(' / ')
-    details.push('请求 / 响应　 IPv6 ' + counts(v6) + '　 IPv4 ' + counts(v4) +
+    details.push('请求 / 响应　内网 IPv4 ' + counts(lan) + '　IPv6 ' + counts(v6) + '　其他 IPv4 ' + counts(v4) +
       (other[0] || other[1] ? '　 未识别 ' + counts(other) : ''))
     if (snapshot.systemIPv6 && !snapshot.local.v6 && snapshot.requests && !snapshot.path) {
       details.push('本机网卡有公网 IPv6，尚未取得可用于直连的 IPv6 候选地址。')
